@@ -28,6 +28,16 @@ public struct SpotifyLoginSheet: View {
                 .padding(.vertical, 8)
 
                 if mode == 0 {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(Color(hex: "#1DB954"))
+                        Text("Tài khoản Google: nhập thẳng Gmail vào ô Email (Spotify sẽ gửi mã 6 số về Gmail), không bấm 'Tiếp tục bằng Google'.")
+                            .font(.caption2)
+                            .foregroundStyle(theme.muted)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+
                     SpotifyWebLoginRepresentable(auth: auth)
                         .ignoresSafeArea(edges: .bottom)
                 } else {

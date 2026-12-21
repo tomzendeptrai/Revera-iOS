@@ -21,7 +21,7 @@ public struct SpotifyWebToken: Codable, Sendable {
 @MainActor
 public final class SpotifyAuthManager: NSObject, ObservableObject {
     public nonisolated static let desktopUserAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
 
     @Published public private(set) var isSignedIn: Bool = false
     @Published public private(set) var currentToken: SpotifyWebToken?
@@ -215,29 +215,78 @@ public final class SpotifyAuthManager: NSObject, ObservableObject {
 
     private static let domInspectScript = """
     (function() {
-      try {
-        var el = document.getElementById('session');
-        if (el && el.textContent) {
-          var s = JSON.parse(el.textContent);
-          if (s && s.accessToken && !s.isAnonymous) {
-            var ver = '1.2.62.0';
-            try {
-              var cfg = document.getElementById('appServerConfig');
-              if (cfg) {
-                var d = JSON.parse(atob(cfg.textContent.trim()));
-                if (d && d.clientVersion) ver = d.clientVersion;
-              }
-            } catch (_) {}
-            window.webkit.messageHandlers.reveraAuth.postMessage({
-              accessToken: String(s.accessToken),
-              expiresAtMs: Number(s.accessTokenExpirationTimestampMs || (Date.now() + 3300000)),
-              clientId: String(s.clientId || ''),
-              appVersion: String(ver),
-              isAnonymous: !!s.isAnonymous
-            });
+      function appVersion() {
+        try {
+          var cfg = document.getElementById('appServerConfig');
+          if (cfg) {
+            var d = JSON.parse(atob(cfg.textContent.trim()));
+            if (d && d.clientVersion) return String(d.clientVersion);
+          }
+        } catch (_) {}
+        return '1.2.62.0';
+      }
+      function sendToken(t, ver) {
+        if (!t || !t.accessToken || t.isAnonymous) return false;
+        window.webkit.messageHandlers.reveraAuth.postMessage({
+          accessToken: String(t.accessToken),
+          expiresAtMs: Number(t.accessTokenExpirationTimestampMs || (Date.now() + 3300000)),
+          clientId: String(t.clientId || ''),
+          appVersion: String(ver || appVersion()),
+          isAnonymous: !!t.isAnonymous
+        });
+        return true;
+      }
+      function findPlatform() {
+        var host = document.getElementById('main') || document.body;
+        if (!host) return null;
+        var roots = [host].concat(Array.prototype.slice.call(host.querySelectorAll('*')));
+        for (var i = 0; i < roots.length; i++) {
+          var el = roots[i];
+          var keys = Object.keys(el);
+          var key = null;
+          for (var j = 0; j < keys.length; j++) {
+            if (keys[j].indexOf('__reactContainer$') === 0) { key = keys[j]; break; }
+          }
+          if (!key) continue;
+          var stack = [el[key]];
+          while (stack.length) {
+            var f = stack.pop();
+            var v = f && f.memoizedProps && f.memoizedProps.value;
+            if (v && typeof v === 'object' && typeof v.getRegistry === 'function') return v;
+            if (f && f.sibling) stack.push(f.sibling);
+            if (f && f.child) stack.push(f.child);
           }
         }
-      } catch (_) {}
+        return null;
+      }
+      function probe() {
+        try {
+          if (location.hostname !== 'open.spotify.com') return;
+          var el = document.getElementById('session');
+          if (el && el.textContent) {
+            var s = JSON.parse(el.textContent);
+            if (sendToken(s)) return;
+          }
+          var platform = findPlatform();
+          if (platform) {
+            var reg = platform.getRegistry();
+            var tokenKey = null;
+            reg._map.forEach(function(_, k) {
+              if (k && k.description === 'TokenProvider') tokenKey = k;
+            });
+            if (tokenKey) {
+              var provider = reg.resolve(tokenKey);
+              if (provider && typeof provider.getToken === 'function') {
+                provider.getToken().then(function(t) {
+                  sendToken(t, platform.version);
+                }).catch(function(){});
+              }
+            }
+          }
+        } catch (_) {}
+      }
+      probe();
+      setInterval(probe, 1200);
     })();
     """
 }
