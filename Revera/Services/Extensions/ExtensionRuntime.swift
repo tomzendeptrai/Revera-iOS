@@ -544,7 +544,8 @@ public final class ExtensionWorker: @unchecked Sendable {
                 ))
             }
             guard !lines.isEmpty else { return nil }
-            let synced = (dict["synced"] as? Bool) ?? lines.contains { $0.timeMs > 0 }
+            let hasTimedLine: Bool = lines.contains(where: { $0.timeMs > 0 })
+            let synced: Bool = (dict["synced"] as? Bool) ?? hasTimedLine
             return Lyrics(lines: lines, synced: synced, language: nil, provider: provider, colors: nil, translationLanguage: dict["translationLanguage"] as? String)
         }
         if let plain = dict["plain"] as? String {
