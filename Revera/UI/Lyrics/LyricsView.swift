@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Authentic Apple Music 60fps Word-by-Word Wave Karaoke Engine:
-// - Continuous multi-word raised-cosine traveling wave ("độ lượn sóng" — adjacent words rise, crest & settle together smoothly)
-// - Wide soft horizontal gradient sweep + automatic word synthesis for line-synced LRC songs
-// - Responsive phone typography (never clips on 375pt iPhone screens)
-// - Progressive depth-of-field blur, 2-line Now Playing preview, and Home live lyrics banner
+// Authentic Apple Music 60fps word-by-word karaoke lyrics engine:
+// - Syllable-aware horizontal gradient sweep + subtle active lift & glow
+// - Progressive distance blur & vertical edge fade mask (Apple Music iOS style)
+// - 2-line inline Now Playing karaoke preview (Revera immersive style)
+// - Compact Home screen live lyrics banner
 
 import SwiftUI
 
-// MARK: - Word & Syllable Wave Clustering Engine
+// MARK: - Word & Syllable Clustering Engine
 
 public struct KaraokeWordCluster: Identifiable, Equatable {
     public struct Span: Equatable {
@@ -27,53 +27,29 @@ public struct KaraokeWordCluster: Identifiable, Equatable {
     /// Continuous 0.0 ... 1.0 horizontal fill progress across all syllables in this word.
     public func fillProgress(at nowMs: Int64) -> CGFloat {
         guard !spans.isEmpty else { return nowMs >= startMs ? 1.0 : 0.0 }
-        let leadIn: Int64 = 45
-        if nowMs <= startMs - leadIn { return 0.0 }
-        let effectiveEnd = max(endMs, startMs + 160)
-        if nowMs >= effectiveEnd { return 1.0 }
+        if nowMs <= startMs { return 0.0 }
+        if nowMs >= endMs && endMs > startMs { return 1.0 }
 
         var totalWeight: CGFloat = 0
         var filledWeight: CGFloat = 0
         for s in spans {
             let w = max(s.weight, 0.5)
             totalWeight += w
-            let dur = max(s.endMs - (s.startMs - leadIn), 140)
-            let raw = CGFloat(nowMs - (s.startMs - leadIn)) / CGFloat(dur)
-            let clamped = min(1.0, max(0.0, raw))
-            // Smoothstep easing so the sweep glides organically instead of robotic linear motion.
-            let eased = clamped * clamped * (3.0 - 2.0 * clamped)
-            filledWeight += w * eased
+            let dur = max(s.endMs - s.startMs, 90)
+            let local = CGFloat(nowMs - s.startMs) / CGFloat(dur)
+            filledWeight += w * min(1.0, max(0.0, local))
         }
         guard totalWeight > 0 else { return 0.0 }
         return min(1.0, max(0.0, filledWeight / totalWeight))
     }
 
-    /// Continuous 0.0 ... 1.0 raised-cosine traveling wave spanning neighboring words:
-    /// gently rises 260ms BEFORE `startMs`, crests across `[startMs..endMs]`, and decays smoothly over 450ms AFTER `endMs`
-    /// so 2–3 adjacent words move together in a cohesive liquid wave rather than jumping discretely!
-    public func waveElevation(at nowMs: Int64) -> CGFloat {
-        let preMs: Double = 260.0
-        let postMs: Double = 450.0
-        let s = Double(startMs)
-        let e = Double(max(endMs, startMs + 180))
-        let t = Double(nowMs)
-
-        if t <= s - preMs || t >= e + postMs {
-            return 0.0
-        }
-        if t < s {
-            // Approaching wave crest: smooth 0 -> 0.55 cosine rise
-            let u = (t - (s - preMs)) / preMs // 0..1
-            return CGFloat(0.55 * 0.5 * (1.0 - cos(.pi * u)))
-        } else if t <= e {
-            // Active singing crest: smooth 0.55 -> 1.0 -> 0.85 arch
-            let u = (t - s) / max(1.0, e - s) // 0..1
-            return CGFloat(0.55 + 0.45 * sin(.pi * min(1.0, u * 0.85 + 0.15)))
-        } else {
-            // Trailing wave wake: smooth 0.85 -> 0 cosine settle while next words crest
-            let u = (t - e) / postMs // 0..1
-            return CGFloat(0.85 * 0.5 * (1.0 + cos(.pi * u)))
-        }
+    /// Smooth 0.0 ... 1.0 boost while the word is actively being sung (drives subtle lift & glow).
+    public func activeGlow(at nowMs: Int64) -> CGFloat {
+        let effectiveEnd = max(endMs, startMs + 180)
+        guard nowMs >= startMs - 30 && nowMs <= effectiveEnd + 90 else { return 0.0 }
+        let p = fillProgress(at: nowMs)
+        // Smooth arch peaking mid-word and settling cleanly as the word completes.
+        return sin(p * .pi)
     }
 }
 
@@ -82,33 +58,9 @@ public enum KaraokeTiming {
         guard lyrics.synced, !lyrics.lines.isEmpty else { return -1 }
         var idx = -1
         for (i, line) in lyrics.lines.enumerated() {
-            if line.timeMs <= nowMs + 110 { idx = i } else { break }
+            if line.timeMs <= nowMs + 100 { idx = i } else { break }
         }
         return idx
-    }
-
-    /// Synthesizes smooth proportional word timings when a lyrics provider only supplies line-synced LRC timestamps,
-    /// so every synced song gets the fluid Apple Music traveling wave!
-    public static func effectiveWords(for line: LyricLine, nextLineMs: Int64?) -> [LyricWord] {
-        if let existing = line.words, !existing.isEmpty {
-            return existing
-        }
-        let tokens = line.text.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !tokens.isEmpty else { return [] }
-        let nextMs = nextLineMs ?? (line.timeMs + 3_400)
-        let spanMs = max(900, min(5_200, (nextMs - line.timeMs) - 180))
-        let totalWeight = max(1, tokens.reduce(0) { $0 + max(2, $1.count) })
-        var cursor = line.timeMs
-        var result: [LyricWord] = []
-        for (i, tok) in tokens.enumerated() {
-            let w = max(2, tok.count)
-            let dur = max(110, Int64((Double(w) / Double(totalWeight)) * Double(spanMs)))
-            let end = (i == tokens.count - 1) ? max(cursor + 120, line.timeMs + spanMs) : (cursor + dur)
-            let suffix = (i == tokens.count - 1) ? "" : " "
-            result.append(LyricWord(startMs: cursor, endMs: end, text: tok + suffix))
-            cursor = end
-        }
-        return result
     }
 
     public static func buildClusters(from words: [LyricWord]) -> [KaraokeWordCluster] {
@@ -123,7 +75,7 @@ public enum KaraokeTiming {
                 return
             }
             let sMs = curSpans.first?.startMs ?? 0
-            let eMs = curSpans.map { max($0.endMs, $0.startMs + 140) }.max() ?? (sMs + 180)
+            let eMs = curSpans.map { max($0.endMs, $0.startMs + 120) }.max() ?? (sMs + 180)
             clusters.append(KaraokeWordCluster(
                 id: clusters.count,
                 displayText: curText,
@@ -151,14 +103,15 @@ public enum KaraokeTiming {
                 continue
             }
 
+            // If a single span contains multiple space-separated words, split proportionally.
             let parts = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
             if parts.count > 1 {
                 let totalChars = max(1, parts.reduce(0) { $0 + $1.count })
-                let totalDur = max(Int64(140), word.endMs - word.startMs)
+                let totalDur = max(Int64(120), word.endMs - word.startMs)
                 var cursorMs = word.startMs
                 for (i, part) in parts.enumerated() {
                     let share = Int64((Double(part.count) / Double(totalChars)) * Double(totalDur))
-                    let partEnd = (i == parts.count - 1) ? max(word.endMs, cursorMs + 90) : (cursorMs + max(70, share))
+                    let partEnd = (i == parts.count - 1) ? max(word.endMs, cursorMs + 80) : (cursorMs + max(60, share))
                     curText += part
                     curSpans.append(.init(text: part, startMs: cursorMs, endMs: partEnd, weight: CGFloat(part.count)))
                     let isLast = (i == parts.count - 1)
@@ -168,6 +121,7 @@ public enum KaraokeTiming {
                     cursorMs = partEnd
                 }
             } else {
+                // CJK characters can wrap individually without spaces.
                 let isCJK = trimmed.unicodeScalars.contains {
                     ($0.value >= 0x3040 && $0.value <= 0x9FFF) || ($0.value >= 0xAC00 && $0.value <= 0xD7AF)
                 }
@@ -175,7 +129,7 @@ public enum KaraokeTiming {
                 curSpans.append(.init(
                     text: trimmed,
                     startMs: word.startMs,
-                    endMs: max(word.endMs, word.startMs + 140),
+                    endMs: max(word.endMs, word.startMs + 120),
                     weight: CGFloat(max(1, trimmed.count))
                 ))
                 if trailingSpace {
@@ -193,30 +147,30 @@ public enum KaraokeTiming {
     }
 }
 
-// MARK: - Phone-Safe Wrapping Word Flow Layout (iOS 16+)
+// MARK: - Wrapping Word Flow Layout (iOS 16+)
 
 public struct KaraokeWordWrapLayout: Layout {
     public var spaceWidth: CGFloat
     public var lineSpacing: CGFloat
     public var alignTrailing: Bool
 
-    public init(spaceWidth: CGFloat = 6.5, lineSpacing: CGFloat = 6, alignTrailing: Bool = false) {
+    public init(spaceWidth: CGFloat = 7, lineSpacing: CGFloat = 6, alignTrailing: Bool = false) {
         self.spaceWidth = spaceWidth
         self.lineSpacing = lineSpacing
         self.alignTrailing = alignTrailing
     }
 
     public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = max(60, proposal.width ?? 320)
+        let maxWidth = proposal.width ?? .infinity
         let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
         guard !rows.isEmpty else { return .zero }
         let height = rows.reduce(CGFloat(0)) { $0 + $1.height } + CGFloat(max(0, rows.count - 1)) * lineSpacing
-        return CGSize(width: proposal.width ?? (rows.map(\.width).max() ?? 0), height: height)
+        let usedWidth = proposal.width ?? (rows.map(\.width).max() ?? 0)
+        return CGSize(width: usedWidth, height: height)
     }
 
     public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let maxWidth = max(60, bounds.width)
-        let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
+        let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
         var y = bounds.minY
         for row in rows {
             var x = alignTrailing ? (bounds.maxX - row.width) : bounds.minX
@@ -254,6 +208,7 @@ public struct KaraokeWordWrapLayout: Layout {
             let gap = wantsSpace ? spaceWidth : 0
 
             if !current.items.isEmpty && current.width + size.width > maxWidth + 0.5 {
+                // Trim trailing gap on previous row's last item.
                 if let last = current.items.last {
                     current.width -= last.gapAfter
                     current.items[current.items.count - 1] = RowItem(index: last.index, size: last.size, gapAfter: 0)
@@ -282,7 +237,7 @@ private struct KaraokeSpaceAfterKey: LayoutValueKey {
     static let defaultValue: Bool = true
 }
 
-// MARK: - Single Wave Word View (Soft Gradient Sweep + Cohesive Traveling Wave Float & Scale)
+// MARK: - Single Karaoke Word View (Smooth Apple Music Horizontal Fill + Lift + Glow)
 
 public struct KaraokeWordPieceView: View {
     public let cluster: KaraokeWordCluster
@@ -290,16 +245,15 @@ public struct KaraokeWordPieceView: View {
     public let fontSize: CGFloat
     public let fontWeight: Font.Weight
     public let unsungOpacity: Double
-    public let waveAmplitude: CGFloat
 
     public var body: some View {
         let p = cluster.fillProgress(at: nowMs)
-        let wave = cluster.waveElevation(at: nowMs)
-        let font = Font.system(size: fontSize, weight: fontWeight, design: .rounded)
+        let glow = cluster.activeGlow(at: nowMs)
+        let font = Font.system(size: fontSize, weight: fontWeight)
 
         Text(cluster.displayText)
             .font(font)
-            .foregroundStyle(.white.opacity(unsungOpacity + 0.14 * Double(wave)))
+            .foregroundStyle(.white.opacity(unsungOpacity))
             .overlay {
                 if p > 0.001 {
                     Text(cluster.displayText)
@@ -310,11 +264,10 @@ public struct KaraokeWordPieceView: View {
                                 if p >= 0.999 {
                                     Color.white
                                 } else {
-                                    // Wide 34% feather creates a silky liquid sweep across letters.
-                                    let feather: CGFloat = 0.34
-                                    let expanded = p * (1.0 + feather) - feather * 0.5
-                                    let lead = min(1, max(0, expanded - feather * 0.5))
-                                    let trail = min(1, max(lead + 0.001, expanded + feather * 0.5))
+                                    // Soft 16% feather edge across the active syllable, exactly like Apple Music Sing.
+                                    let feather: CGFloat = 0.16
+                                    let lead = max(0, p - feather * 0.5)
+                                    let trail = min(1, p + feather * 0.5)
                                     LinearGradient(
                                         stops: [
                                             .init(color: .white, location: 0),
@@ -331,91 +284,73 @@ public struct KaraokeWordPieceView: View {
                         )
                 }
             }
-            .scaleEffect(1.0 + 0.032 * wave)
-            .offset(y: -waveAmplitude * wave)
-            .shadow(color: .white.opacity(0.32 * Double(wave)), radius: 8 * wave, x: 0, y: 1)
+            .shadow(color: .white.opacity(0.38 * glow), radius: 7 * glow, x: 0, y: 0)
+            .offset(y: -1.6 * glow)
             .layoutValue(key: KaraokeSpaceAfterKey.self, value: cluster.hasSpaceAfter)
     }
 }
 
-// MARK: - Karaoke Line Renderer
+// MARK: - Karaoke Line Renderer (Word-Synced or Line-Synced)
 
 public struct KaraokeLineTextView: View {
     public let line: LyricLine
-    public let nextLineMs: Int64?
     public let isActive: Bool
     public let isPast: Bool
     public let nowMs: Int64
     public let activeFontSize: CGFloat
     public let inactiveFontSize: CGFloat
     public let unsungOpacity: Double
-    public let waveAmplitude: CGFloat
     public let wordSyncEnabled: Bool
 
     public init(
         line: LyricLine,
-        nextLineMs: Int64? = nil,
         isActive: Bool,
         isPast: Bool,
         nowMs: Int64,
-        activeFontSize: CGFloat = 25,
-        inactiveFontSize: CGFloat = 23,
-        unsungOpacity: Double = 0.35,
-        waveAmplitude: CGFloat = 3.2,
+        activeFontSize: CGFloat = 28,
+        inactiveFontSize: CGFloat = 26,
+        unsungOpacity: Double = 0.36,
         wordSyncEnabled: Bool = true
     ) {
         self.line = line
-        self.nextLineMs = nextLineMs
         self.isActive = isActive
         self.isPast = isPast
         self.nowMs = nowMs
         self.activeFontSize = activeFontSize
         self.inactiveFontSize = inactiveFontSize
         self.unsungOpacity = unsungOpacity
-        self.waveAmplitude = waveAmplitude
         self.wordSyncEnabled = wordSyncEnabled
     }
 
     public var body: some View {
         let alignTrailing = line.voice == 2
-        if isActive, wordSyncEnabled {
-            let words = KaraokeTiming.effectiveWords(for: line, nextLineMs: nextLineMs)
+        if isActive, wordSyncEnabled, let words = line.words, !words.isEmpty {
             let clusters = KaraokeTiming.buildClusters(from: words)
-            if !clusters.isEmpty {
-                KaraokeWordWrapLayout(
-                    spaceWidth: activeFontSize * 0.27,
-                    lineSpacing: activeFontSize * 0.20,
-                    alignTrailing: alignTrailing
-                ) {
-                    ForEach(clusters) { cluster in
-                        KaraokeWordPieceView(
-                            cluster: cluster,
-                            nowMs: nowMs,
-                            fontSize: activeFontSize,
-                            fontWeight: .bold,
-                            unsungOpacity: unsungOpacity,
-                            waveAmplitude: waveAmplitude
-                        )
-                    }
+            KaraokeWordWrapLayout(
+                spaceWidth: activeFontSize * 0.27,
+                lineSpacing: activeFontSize * 0.18,
+                alignTrailing: alignTrailing
+            ) {
+                ForEach(clusters) { cluster in
+                    KaraokeWordPieceView(
+                        cluster: cluster,
+                        nowMs: nowMs,
+                        fontSize: activeFontSize,
+                        fontWeight: .bold,
+                        unsungOpacity: unsungOpacity
+                    )
                 }
-            } else {
-                fallbackStaticText(alignTrailing: alignTrailing)
             }
         } else {
-            fallbackStaticText(alignTrailing: alignTrailing)
+            Text(line.text)
+                .font(.system(size: isActive ? activeFontSize : inactiveFontSize, weight: .bold))
+                .foregroundStyle(.white.opacity(isActive ? 1.0 : (isPast ? 0.34 : 0.44)))
+                .multilineTextAlignment(alignTrailing ? .trailing : .leading)
         }
-    }
-
-    private func fallbackStaticText(alignTrailing: Bool) -> some View {
-        Text(line.text)
-            .font(.system(size: isActive ? activeFontSize : inactiveFontSize, weight: .bold, design: .rounded))
-            .foregroundStyle(.white.opacity(isActive ? 1.0 : (isPast ? 0.34 : 0.44)))
-            .multilineTextAlignment(alignTrailing ? .trailing : .leading)
-            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
-// MARK: - 2-Line Live Karaoke Preview on Main Now Playing Screen
+// MARK: - 2-Line Live Karaoke Preview on Main Now Playing Screen (Matches Screenshot 1!)
 
 public struct InlineNowPlayingLyricsPreview: View {
     @EnvironmentObject var player: AudioPlayerEngine
@@ -437,24 +372,23 @@ public struct InlineNowPlayingLyricsPreview: View {
 
                 Button(action: onTap) {
                     HStack(alignment: .center, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 5) {
+                        VStack(alignment: .leading, spacing: 4) {
                             KaraokeLineTextView(
                                 line: firstLine,
-                                nextLineMs: secondLine?.timeMs,
                                 isActive: lyrics.synced && rawIdx >= 0,
                                 isPast: false,
                                 nowMs: nowMs,
-                                activeFontSize: 16,
-                                inactiveFontSize: 16,
-                                unsungOpacity: 0.46,
-                                waveAmplitude: 1.8,
+                                activeFontSize: 16.5,
+                                inactiveFontSize: 16.5,
+                                unsungOpacity: 0.48,
                                 wordSyncEnabled: theme.wordByWordLyrics
                             )
+                            .lineLimit(2)
 
                             if let next = secondLine {
                                 Text(next.text)
-                                    .font(.system(size: 15.5, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(.white.opacity(0.48))
+                                    .font(.system(size: 16.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.50))
                                     .lineLimit(1)
                             }
                         }
@@ -498,35 +432,33 @@ public struct HomeLiveLyricsBanner: View {
                 } label: {
                     HStack(spacing: 12) {
                         ArtworkImage(url: track.coverURL, cornerRadius: 8)
-                            .frame(width: 42, height: 42)
+                            .frame(width: 44, height: 44)
 
                         VStack(alignment: .leading, spacing: 3) {
                             KaraokeLineTextView(
                                 line: line,
-                                nextLineMs: nextLine?.timeMs,
                                 isActive: lyrics.synced,
                                 isPast: false,
                                 nowMs: nowMs,
-                                activeFontSize: 14,
-                                inactiveFontSize: 14,
+                                activeFontSize: 14.5,
+                                inactiveFontSize: 14.5,
                                 unsungOpacity: 0.48,
-                                waveAmplitude: 1.2,
                                 wordSyncEnabled: theme.wordByWordLyrics
                             )
-                            .lineLimit(2)
+                            .lineLimit(1)
 
                             Text(nextLine?.text ?? "\(track.name) · \(track.primaryArtist)")
                                 .font(.caption)
-                                .foregroundStyle(.white.opacity(0.50))
+                                .foregroundStyle(.white.opacity(0.52))
                                 .lineLimit(1)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Spacer(minLength: 4)
 
                         Image(systemName: "quote.bubble.fill")
                             .font(.subheadline)
                             .foregroundStyle(theme.accent)
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .reveraGlassCard(cornerRadius: 16, interactive: true)
                 }
@@ -536,25 +468,15 @@ public struct HomeLiveLyricsBanner: View {
     }
 }
 
-// MARK: - Full Apple Music Inline Scrolling Lyrics View (Phone-Optimized Width & Depth Blur)
+// MARK: - Full Apple Music Inline Scrolling Lyrics View (Matches Screenshot 2!)
 
 public struct AppleMusicInlineLyricsScroll: View {
     @EnvironmentObject var player: AudioPlayerEngine
     @EnvironmentObject var theme: ThemeManager
-    public let containerWidth: CGFloat
     public let onOpenSourcePicker: () -> Void
 
-    public init(containerWidth: CGFloat = 375, onOpenSourcePicker: @escaping () -> Void) {
-        self.containerWidth = containerWidth
+    public init(onOpenSourcePicker: @escaping () -> Void) {
         self.onOpenSourcePicker = onOpenSourcePicker
-    }
-
-    private var activeFontSize: CGFloat {
-        containerWidth <= 385 ? 24.5 : 27.5
-    }
-
-    private var inactiveFontSize: CGFloat {
-        containerWidth <= 385 ? 22.0 : 24.5
     }
 
     public var body: some View {
@@ -575,13 +497,12 @@ public struct AppleMusicInlineLyricsScroll: View {
 
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: 22) {
-                            Color.clear.frame(height: 16)
+                        LazyVStack(alignment: .leading, spacing: 24) {
+                            Color.clear.frame(height: 18)
 
                             ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { idx, line in
                                 let isActive = lyrics.synced && idx == activeIdx
                                 let isPast = lyrics.synced && activeIdx >= 0 && idx < activeIdx
-                                let nextMs = (idx + 1 < lyrics.lines.count) ? lyrics.lines[idx + 1].timeMs : nil
                                 let dist = (lyrics.synced && activeIdx >= 0) ? (idx - activeIdx) : 0
                                 let blurAmount = appleMusicBlur(distance: dist, synced: lyrics.synced)
                                 let rowOpacity = appleMusicOpacity(distance: dist, synced: lyrics.synced)
@@ -590,14 +511,12 @@ public struct AppleMusicInlineLyricsScroll: View {
                                 VStack(alignment: alignRight ? .trailing : .leading, spacing: 6) {
                                     KaraokeLineTextView(
                                         line: line,
-                                        nextLineMs: nextMs,
                                         isActive: isActive,
                                         isPast: isPast,
                                         nowMs: nowMs,
-                                        activeFontSize: activeFontSize,
-                                        inactiveFontSize: inactiveFontSize,
-                                        unsungOpacity: 0.36,
-                                        waveAmplitude: 3.4,
+                                        activeFontSize: 28,
+                                        inactiveFontSize: 26,
+                                        unsungOpacity: 0.38,
                                         wordSyncEnabled: theme.wordByWordLyrics
                                     )
 
@@ -618,11 +537,10 @@ public struct AppleMusicInlineLyricsScroll: View {
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: alignRight ? .trailing : .leading)
-                                .padding(.vertical, 2)
                                 .opacity(rowOpacity)
                                 .blur(radius: blurAmount)
-                                .scaleEffect(isActive ? 1.0 : 0.965, anchor: alignRight ? .trailing : .leading)
-                                .animation(.interpolatingSpring(stiffness: 170, damping: 22), value: activeIdx)
+                                .scaleEffect(isActive ? 1.0 : 0.97, anchor: alignRight ? .trailing : .leading)
+                                .animation(.spring(response: 0.42, dampingFraction: 0.86), value: activeIdx)
                                 .id(line.id)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
@@ -634,24 +552,22 @@ public struct AppleMusicInlineLyricsScroll: View {
 
                             if let prov = lyrics.provider {
                                 Button(action: onOpenSourcePicker) {
-                                    Text("Synced via \(prov) · Tap to switch source")
+                                    Text("Written & synced via \(prov) · Tap to switch source")
                                         .font(.caption)
                                         .foregroundStyle(.white.opacity(0.45))
                                         .padding(.top, 12)
-                                        .padding(.bottom, 42)
+                                        .padding(.bottom, 48)
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
-                        .padding(.horizontal, 22)
-                        .frame(width: containerWidth)
+                        .padding(.horizontal, 26)
                     }
-                    .frame(width: containerWidth)
                     .mask(
                         LinearGradient(
                             stops: [
                                 .init(color: .clear, location: 0.0),
-                                .init(color: .black, location: 0.08),
+                                .init(color: .black, location: 0.09),
                                 .init(color: .black, location: 0.86),
                                 .init(color: .clear, location: 1.0)
                             ],
@@ -661,13 +577,13 @@ public struct AppleMusicInlineLyricsScroll: View {
                     )
                     .onAppear {
                         if lyrics.lines.indices.contains(activeIdx) {
-                            proxy.scrollTo(lyrics.lines[activeIdx].id, anchor: UnitPoint(x: 0.5, y: 0.32))
+                            proxy.scrollTo(lyrics.lines[activeIdx].id, anchor: UnitPoint(x: 0.5, y: 0.30))
                         }
                     }
                     .onChange(of: activeIdx) { newIdx in
                         guard lyrics.lines.indices.contains(newIdx) else { return }
-                        withAnimation(.interpolatingSpring(stiffness: 150, damping: 21)) {
-                            proxy.scrollTo(lyrics.lines[newIdx].id, anchor: UnitPoint(x: 0.5, y: 0.32))
+                        withAnimation(.spring(response: 0.46, dampingFraction: 0.85)) {
+                            proxy.scrollTo(lyrics.lines[newIdx].id, anchor: UnitPoint(x: 0.5, y: 0.30))
                         }
                     }
                 }
@@ -676,7 +592,7 @@ public struct AppleMusicInlineLyricsScroll: View {
             VStack(spacing: 12) {
                 Spacer()
                 Image(systemName: "quote.bubble")
-                    .font(.system(size: 34))
+                    .font(.system(size: 36))
                     .foregroundStyle(.white.opacity(0.45))
                 Text("No lyrics found for this track")
                     .font(.subheadline.weight(.semibold))
@@ -689,18 +605,20 @@ public struct AppleMusicInlineLyricsScroll: View {
                     .reveraGlassCapsule()
                 Spacer()
             }
-            .frame(width: containerWidth)
+            .frame(maxWidth: .infinity)
         }
     }
 
+    /// Matches Apple Music iOS lyrics depth-of-field blur (Screenshot 2):
+    /// active line = 0, immediate upcoming line (+1) stays crisp for reading ahead, past & distant lines blur progressively.
     private func appleMusicBlur(distance: Int, synced: Bool) -> CGFloat {
         guard synced else { return 0 }
         switch distance {
         case 0: return 0
-        case 1: return 0.4
+        case 1: return 0.35
         case -1: return 2.2
         case 2: return 1.8
-        default: return min(4.5, CGFloat(abs(distance)) * 1.45)
+        default: return min(4.6, CGFloat(abs(distance)) * 1.5)
         }
     }
 
@@ -708,10 +626,10 @@ public struct AppleMusicInlineLyricsScroll: View {
         guard synced else { return 0.92 }
         switch distance {
         case 0: return 1.0
-        case 1: return 0.76
-        case -1: return 0.40
-        case 2: return 0.50
-        default: return max(0.20, 0.50 - Double(abs(distance) - 2) * 0.10)
+        case 1: return 0.78
+        case -1: return 0.42
+        case 2: return 0.52
+        default: return max(0.22, 0.52 - Double(abs(distance) - 2) * 0.10)
         }
     }
 }
@@ -738,7 +656,7 @@ public struct LyricsSourcePickerSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(src.name).foregroundStyle(.white)
                                     if src.wordSyncedCapable {
-                                        Text("Word-by-word Apple Music wave sync")
+                                        Text("Word-by-word Apple Music sync")
                                             .font(.caption2)
                                             .foregroundStyle(theme.accent)
                                     }

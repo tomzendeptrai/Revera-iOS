@@ -41,8 +41,6 @@ public struct PlaylistDetailView: View {
         ZStack(alignment: .top) {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 0) {
-                    ScrollCollapseReader()
-
                     // Apple Music Editorial Header with ambient blurred artwork mesh
                     ZStack(alignment: .bottom) {
                         ambientHeaderBackdrop(url: activeCover)
@@ -167,10 +165,8 @@ public struct PlaylistDetailView: View {
                         .padding(.horizontal, 16)
                     }
                 }
-                .padding(.bottom, 140)
+                .padding(.bottom, 96)
             }
-            .coordinateSpace(name: "reveraScroll")
-            .onPreferenceChange(ScrollOffsetPreferenceKey.self) { app.handleScrollOffset($0) }
             .ignoresSafeArea(edges: .top)
 
             // Floating Circular Liquid Glass Top Bar (`<` & `•••`)
@@ -251,8 +247,6 @@ public struct AlbumDetailView: View {
         ZStack(alignment: .top) {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 0) {
-                    ScrollCollapseReader()
-
                     ZStack(alignment: .bottom) {
                         ambientHeaderBackdrop(url: activeCover)
 
@@ -330,10 +324,8 @@ public struct AlbumDetailView: View {
                         .padding(.horizontal, 16)
                     }
                 }
-                .padding(.bottom, 140)
+                .padding(.bottom, 96)
             }
-            .coordinateSpace(name: "reveraScroll")
-            .onPreferenceChange(ScrollOffsetPreferenceKey.self) { app.handleScrollOffset($0) }
             .ignoresSafeArea(edges: .top)
 
             floatingDetailTopBar(onReload: { Task { await loadAlbum() } })
@@ -376,8 +368,6 @@ public struct ArtistDetailView: View {
         ZStack(alignment: .top) {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
-                    ScrollCollapseReader()
-
                     ZStack(alignment: .bottomLeading) {
                         ArtworkImage(url: data?.headerImageURL ?? data?.artist.imageURL ?? initialImage, cornerRadius: 0)
                             .frame(height: 290)
@@ -475,10 +465,8 @@ public struct ArtistDetailView: View {
                         }
                     }
                 }
-                .padding(.bottom, 140)
+                .padding(.bottom, 96)
             }
-            .coordinateSpace(name: "reveraScroll")
-            .onPreferenceChange(ScrollOffsetPreferenceKey.self) { app.handleScrollOffset($0) }
             .ignoresSafeArea(edges: .top)
 
             floatingDetailTopBar(onReload: nil)

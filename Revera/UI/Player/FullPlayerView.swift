@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Phone-Optimized Native Apple Music & Revera Immersive Full Player:
-// - Strict GeometryReader screen-width constraint (backdrop placed in .background so scaledToFill NEVER widens ZStack!)
-// - Native swipe-down sheet dismissal + inline 2-line live wave karaoke preview + full Apple Music inline lyrics mode
-// - Capsule scrub & volume sliders + live measured audio bitrate badge (kbps)
+// Native Apple Music & Revera Immersive Full Player:
+// - Native swipe-down sheet dismissal (no tap-to-go-back required!)
+// - Always-visible 2-line live word-by-word karaoke preview above Song Title (Screenshot 1)
+// - Seamless inline morph into full Apple Music blurred word-by-word Lyrics view (Screenshot 2)
+// - Capsule scrub & volume bars + live measured audio bitrate meter (kbps)
 
 import SwiftUI
 import UIKit
@@ -23,35 +24,26 @@ public struct FullPlayerView: View {
     public init() {}
 
     public var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-
-            Group {
-                if let track = player.currentTrack {
-                    if theme.lookMode == .immersive || showLyrics {
-                        appleMusicImmersiveBody(track, width: w, height: h)
-                    } else {
-                        classicBody(track, width: w, height: h)
-                    }
+        Group {
+            if let track = player.currentTrack {
+                if theme.lookMode == .immersive || showLyrics {
+                    appleMusicImmersiveBody(track)
                 } else {
-                    VStack(spacing: 14) {
-                        Image(systemName: "music.note")
-                            .font(.system(size: 40))
-                            .foregroundStyle(.white.opacity(0.45))
-                        Text("Not Playing")
-                            .font(.headline)
-                            .foregroundStyle(.white.opacity(0.8))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    classicBody(track)
+                }
+            } else {
+                VStack(spacing: 14) {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text("Not Playing")
+                        .font(.headline)
+                        .foregroundStyle(.white.opacity(0.8))
                 }
             }
-            .frame(width: w, height: h)
-            .clipped()
-            .background {
-                backdropLayer(width: w, height: h)
-            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { backdropLayer }
         .onAppear {
             if app.openFullPlayerInLyrics {
                 showLyrics = true
@@ -79,11 +71,11 @@ public struct FullPlayerView: View {
         }
     }
 
-    // MARK: - Strictly Bounded Backdrop (Never expands parent container horizontally!)
+    // MARK: - Backdrop (Blurred Artwork Mesh OR Full-bleed Spotify Canvas Video)
 
     @ViewBuilder
-    private func backdropLayer(width: CGFloat, height: CGFloat) -> some View {
-        Color(hex: theme.lookMode == .immersive ? "#18191E" : "#153827")
+    private var backdropLayer: some View {
+        Color(hex: theme.lookMode == .immersive ? "#1A1B20" : "#153827")
             .overlay {
                 if !showLyrics, theme.animatedCoversEnabled, let canvas = player.animatedCover, !canvas.isSquare {
                     LoopingVideoView(url: canvas.videoURL, isPaused: !player.isPlaying)
@@ -92,9 +84,8 @@ public struct FullPlayerView: View {
                         if case .success(let img) = phase {
                             img.resizable()
                                 .scaledToFill()
-                                .frame(width: width, height: height)
-                                .blur(radius: 68)
-                                .scaleEffect(1.3)
+                                .blur(radius: 72)
+                                .scaleEffect(1.35)
                                 .opacity(showLyrics ? 0.76 : 0.70)
                         }
                     }
@@ -103,8 +94,8 @@ public struct FullPlayerView: View {
             .overlay {
                 LinearGradient(
                     colors: [
-                        .black.opacity(showLyrics ? 0.25 : 0.20),
-                        .black.opacity(showLyrics ? 0.38 : 0.45),
+                        .black.opacity(showLyrics ? 0.24 : 0.18),
+                        .black.opacity(showLyrics ? 0.36 : 0.48),
                         .black.opacity(0.84)
                     ],
                     startPoint: .top,
@@ -115,72 +106,74 @@ public struct FullPlayerView: View {
             .ignoresSafeArea()
     }
 
-    // MARK: - Apple Music / Revera Unified Body (Phone-Safe Width & Height)
+    // MARK: - Apple Music / Revera Unified Body (Artwork/Canvas Mode <-> Inline Apple Music Lyrics Mode)
 
-    private func appleMusicImmersiveBody(_ track: Track, width: CGFloat, height: CGFloat) -> some View {
-        let compactPhone = height < 730 || width <= 380
-        let coverSide = min(width - 48, height * (compactPhone ? 0.36 : 0.40))
-
-        return VStack(spacing: 0) {
-            Spacer().frame(height: compactPhone ? 16 : 20)
+    private func appleMusicImmersiveBody(_ track: Track) -> some View {
+        VStack(spacing: 0) {
+            // Top spacing below system presentationDragIndicator
+            Spacer().frame(height: 18)
 
             if showLyrics {
+                // Screenshot 2: Compact Apple Music Lyrics Header (48x48 cover + Title + Artist + •••)
                 appleMusicCompactHeader(track)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 6)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 8)
                     .transition(.move(edge: .top).combined(with: .opacity))
 
-                AppleMusicInlineLyricsScroll(containerWidth: width) {
+                // Screenshot 2: Blurred depth-of-field 60fps word-by-word scrolling lyrics
+                AppleMusicInlineLyricsScroll {
                     showLyricsSourceSheet = true
                 }
-                .frame(width: width)
                 .frame(maxHeight: .infinity)
                 .transition(.opacity)
             } else {
-                Spacer(minLength: 6)
+                // Screenshot 1: Main Artwork / Full-bleed Canvas + 2-Line Live Inline Lyrics above Song Title
+                Spacer(minLength: 10)
 
                 if !(theme.animatedCoversEnabled && player.animatedCover?.isSquare == false) {
                     squareCoverView(track, cornerRadius: 16)
-                        .frame(width: coverSide, height: coverSide)
-                        .shadow(color: .black.opacity(0.48), radius: 24, y: 12)
+                        .frame(maxWidth: 320, maxHeight: 320)
+                        .aspectRatio(1, contentMode: .fit)
+                        .shadow(color: .black.opacity(0.48), radius: 26, y: 14)
                         .scaleEffect(player.isPlaying ? 1.0 : 0.88)
                         .animation(.spring(response: 0.45, dampingFraction: 0.78), value: player.isPlaying)
+                        .padding(.horizontal, 28)
                 } else {
                     Spacer()
                 }
 
-                Spacer(minLength: 10)
+                Spacer(minLength: 14)
 
-                // Always-visible 2-line live wave karaoke preview right above Song Title
+                // Always-visible 2-line live word-by-word karaoke preview right above Song Title (Screenshot 1!)
                 InlineNowPlayingLyricsPreview {
                     withAnimation(.spring(response: 0.44, dampingFraction: 0.86)) {
                         showLyrics = true
                     }
                 }
-                .padding(.horizontal, 22)
-                .padding(.bottom, 6)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 8)
 
                 // Title, Artist + Circular Glass Star & Menu buttons
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(track.name)
-                            .font(.system(size: compactPhone ? 20 : 22, weight: .bold))
+                            .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                         Text(track.artistDisplay)
-                            .font(.system(size: compactPhone ? 16 : 17.5))
+                            .font(.system(size: 18, weight: .regular))
                             .foregroundStyle(.white.opacity(0.70))
                             .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Spacer()
 
-                    ReveraGlassGroup(spacing: 8) {
-                        HStack(spacing: 8) {
+                    ReveraGlassGroup(spacing: 10) {
+                        HStack(spacing: 10) {
                             Button { player.toggleLikeCurrentTrack() } label: {
                                 Image(systemName: player.isCurrentTrackLiked ? "star.fill" : "star")
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(size: 15, weight: .semibold))
                                     .foregroundStyle(player.isCurrentTrackLiked ? theme.accent : .white.opacity(0.9))
-                                    .frame(width: 36, height: 36)
+                                    .frame(width: 38, height: 38)
                                     .reveraGlassCircle(interactive: true)
                             }
                             .buttonStyle(.plain)
@@ -189,7 +182,7 @@ public struct FullPlayerView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 22)
+                .padding(.horizontal, 24)
             }
 
             if let err = player.playbackError {
@@ -202,67 +195,67 @@ public struct FullPlayerView: View {
                         .padding(.vertical, 4)
                         .reveraGlassCapsule()
                 }
-                .padding(.horizontal, 22)
-                .padding(.top, 6)
+                .padding(.horizontal, 24)
+                .padding(.top, 8)
             }
 
-            // Shared Apple Music Capsule Progress Scrubber + Live Bitrate Center Badge
+            // Shared Apple Music Capsule Progress Scrubber + Live Bitrate Center Badge (Screenshots 1 & 2)
             appleMusicScrubberSection
-                .padding(.horizontal, 22)
-                .padding(.top, showLyrics ? 8 : (compactPhone ? 12 : 16))
+                .padding(.horizontal, 24)
+                .padding(.top, showLyrics ? 10 : 18)
 
             // Shared Apple Music Transport Controls
-            HStack(spacing: compactPhone ? 46 : 54) {
+            HStack(spacing: 54) {
                 Button { player.previous() } label: {
                     Image(systemName: "backward.fill")
-                        .font(.system(size: compactPhone ? 26 : 29, weight: .semibold))
+                        .font(.system(size: 29, weight: .semibold))
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
 
                 Button { player.togglePlayPause() } label: {
                     if player.isLoading {
-                        ProgressView().tint(.white).scaleEffect(1.3)
+                        ProgressView().tint(.white).scaleEffect(1.35)
                     } else {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: compactPhone ? 40 : 44, weight: .bold))
+                            .font(.system(size: 44, weight: .bold))
                             .foregroundStyle(.white)
                     }
                 }
                 .buttonStyle(.plain)
-                .frame(width: 58, height: 52)
+                .frame(width: 60, height: 56)
 
                 Button { player.next() } label: {
                     Image(systemName: "forward.fill")
-                        .font(.system(size: compactPhone ? 26 : 29, weight: .semibold))
+                        .font(.system(size: 29, weight: .semibold))
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.top, showLyrics ? 10 : (compactPhone ? 12 : 16))
+            .padding(.top, showLyrics ? 12 : 18)
 
             // Shared Apple Music Capsule Volume Bar
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Image(systemName: "speaker.fill")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(.white.opacity(0.55))
                 AppleMusicCapsuleSlider(
                     value: Binding(
                         get: { Double(player.volume) },
                         set: { player.volume = Float($0) }
                     ),
-                    trackHeight: 5.5,
-                    expandedHeight: 10
+                    trackHeight: 6,
+                    expandedHeight: 11
                 )
-                .frame(height: 15)
+                .frame(height: 16)
                 Image(systemName: "speaker.wave.3.fill")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(.white.opacity(0.55))
             }
-            .padding(.horizontal, 22)
-            .padding(.top, showLyrics ? 10 : (compactPhone ? 12 : 18))
+            .padding(.horizontal, 24)
+            .padding(.top, showLyrics ? 14 : 20)
 
-            // Shared Apple Music Bottom Action Row (Lyrics toggle pill, AirPlay, Queue — fits 100% inside 375pt!)
+            // Shared Apple Music Bottom Action Row (Lyrics toggle pill, AirPlay, Queue)
             HStack {
                 Button {
                     withAnimation(.spring(response: 0.44, dampingFraction: 0.86)) {
@@ -270,12 +263,12 @@ public struct FullPlayerView: View {
                     }
                 } label: {
                     Image(systemName: showLyrics ? "quote.bubble.fill" : "quote.bubble")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(showLyrics ? .black : .white.opacity(0.82))
-                        .frame(width: 40, height: 34)
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(showLyrics ? .black : .white.opacity(0.78))
+                        .frame(width: 40, height: 36)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(showLyrics ? Color.white.opacity(0.90) : Color.clear)
+                                .fill(showLyrics ? Color.white.opacity(0.88) : Color.clear)
                         )
                 }
                 .buttonStyle(.plain)
@@ -283,23 +276,22 @@ public struct FullPlayerView: View {
                 Spacer()
 
                 AirPlayRouteButton(tintColor: UIColor.white.withAlphaComponent(0.82))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 34, height: 34)
 
                 Spacer()
 
                 Button { showQueue = true } label: {
                     Image(systemName: "list.bullet")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.82))
-                        .frame(width: 40, height: 34)
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .frame(width: 40, height: 36)
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 34)
-            .padding(.top, 10)
-            .padding(.bottom, compactPhone ? 12 : 16)
+            .padding(.horizontal, 42)
+            .padding(.top, 12)
+            .padding(.bottom, 16)
         }
-        .frame(width: width)
     }
 
     private func appleMusicCompactHeader(_ track: Track) -> some View {
@@ -309,26 +301,27 @@ public struct FullPlayerView: View {
                     showLyrics = false
                 }
             } label: {
-                HStack(spacing: 11) {
-                    ArtworkImage(url: track.coverURL, cornerRadius: 8)
-                        .frame(width: 44, height: 44)
-                        .shadow(color: .black.opacity(0.35), radius: 6, y: 3)
+                HStack(spacing: 12) {
+                    ArtworkImage(url: track.coverURL, cornerRadius: 9)
+                        .frame(width: 48, height: 48)
+                        .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
 
-                    VStack(alignment: .leading, spacing: 1.5) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(track.name)
-                            .font(.system(size: 15.5, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                         Text(track.artistDisplay)
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 14))
                             .foregroundStyle(.white.opacity(0.68))
                             .lineLimit(1)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            Spacer()
 
             overflowMenuButton
         }
@@ -354,7 +347,7 @@ public struct FullPlayerView: View {
             }
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 14, weight: .bold))
+                .font(.system(size: 15, weight: .bold))
                 .foregroundStyle(.white.opacity(0.9))
                 .frame(width: 36, height: 36)
                 .reveraGlassCircle(interactive: true)
@@ -366,14 +359,16 @@ public struct FullPlayerView: View {
         let currentFrac = isScrubbing ? scrubFraction : min(1, max(0, player.currentTime / dur))
         let displaySec = currentFrac * dur
 
-        return VStack(spacing: 5) {
+        return VStack(spacing: 6) {
             AppleMusicCapsuleSlider(
                 value: Binding(
                     get: { currentFrac },
-                    set: { scrubFraction = $0 }
+                    set: { newFrac in
+                        scrubFraction = newFrac
+                    }
                 ),
-                trackHeight: 6,
-                expandedHeight: 11,
+                trackHeight: 6.5,
+                expandedHeight: 12,
                 onEditingChanged: { editing in
                     if editing {
                         scrubFraction = min(1, max(0, player.currentTime / dur))
@@ -384,49 +379,49 @@ public struct FullPlayerView: View {
                     }
                 }
             )
-            .frame(height: 15)
+            .frame(height: 16)
 
-            HStack(spacing: 6) {
+            HStack(alignment: .center) {
                 Text(formatDuration(displaySec))
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.58))
-                    .fixedSize()
+                    .frame(width: 46, alignment: .leading)
 
-                Spacer(minLength: 4)
+                Spacer()
 
+                // Center quality & live measured bitrate badge (tap for full bitrate diagnostics!)
                 Button { showQualitySheet = true } label: {
                     HStack(spacing: 4) {
                         if player.activeStream?.isLossless == true {
                             Image(systemName: "waveform")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(theme.accent)
                         }
                         Text(player.compactQualityBadge)
-                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .lineLimit(1)
                     }
-                    .foregroundStyle(.white.opacity(0.75))
-                    .padding(.horizontal, 8)
+                    .foregroundStyle(.white.opacity(0.72))
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 3)
                     .background(Color.white.opacity(0.10), in: Capsule())
                 }
                 .buttonStyle(.plain)
 
-                Spacer(minLength: 4)
+                Spacer()
 
                 Text("-\(formatDuration(max(0, dur - displaySec)))")
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.58))
-                    .fixedSize()
+                    .frame(width: 46, alignment: .trailing)
             }
         }
     }
 
-    // MARK: - Classic Mode Body
+    // MARK: - Classic Mode Body (Swipe-down ready + inline lyrics preview)
 
-    private func classicBody(_ track: Track, width: CGFloat, height: CGFloat) -> some View {
-        let coverSide = min(width - 52, height * 0.36)
-        return VStack(spacing: 0) {
+    private func classicBody(_ track: Track) -> some View {
+        VStack(spacing: 0) {
             Spacer().frame(height: 18)
 
             HStack {
@@ -446,24 +441,26 @@ public struct FullPlayerView: View {
             }
             .padding(.horizontal, 20)
 
-            Spacer(minLength: 10)
+            Spacer(minLength: 12)
 
             if !(theme.animatedCoversEnabled && player.animatedCover?.isSquare == false) {
                 squareCoverView(track, cornerRadius: 12)
-                    .frame(width: coverSide, height: coverSide)
+                    .frame(maxWidth: 310, maxHeight: 310)
+                    .aspectRatio(1, contentMode: .fit)
                     .shadow(color: .black.opacity(0.4), radius: 18, y: 10)
+                    .padding(.horizontal, 24)
             } else {
                 Spacer()
             }
 
-            Spacer(minLength: 10)
+            Spacer(minLength: 12)
 
             InlineNowPlayingLyricsPreview {
                 withAnimation(.spring(response: 0.44, dampingFraction: 0.86)) {
                     showLyrics = true
                 }
             }
-            .padding(.horizontal, 22)
+            .padding(.horizontal, 24)
             .padding(.bottom, 6)
 
             HStack {
@@ -484,11 +481,11 @@ public struct FullPlayerView: View {
                         .foregroundStyle(player.isCurrentTrackLiked ? theme.accent : .white)
                 }
             }
-            .padding(.horizontal, 22)
+            .padding(.horizontal, 24)
 
             appleMusicScrubberSection
-                .padding(.horizontal, 22)
-                .padding(.top, 12)
+                .padding(.horizontal, 24)
+                .padding(.top, 14)
 
             HStack {
                 Button { player.shuffle.toggle() } label: {
@@ -503,7 +500,7 @@ public struct FullPlayerView: View {
                 Spacer()
                 Button { player.togglePlayPause() } label: {
                     ZStack {
-                        Circle().fill(.white).frame(width: 60, height: 60)
+                        Circle().fill(.white).frame(width: 62, height: 62)
                         if player.isLoading {
                             ProgressView().tint(.black)
                         } else {
@@ -524,8 +521,8 @@ public struct FullPlayerView: View {
                         .foregroundStyle(player.repeatMode == .off ? .white.opacity(0.8) : theme.accent)
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 12)
+            .padding(.horizontal, 24)
+            .padding(.top, 14)
 
             HStack {
                 Button {
@@ -555,21 +552,16 @@ public struct FullPlayerView: View {
                         .foregroundStyle(.white.opacity(0.85))
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 14)
-            .padding(.bottom, 16)
+            .padding(.horizontal, 24)
+            .padding(.top, 16)
+            .padding(.bottom, 18)
         }
-        .frame(width: width)
     }
 
     @ViewBuilder
     private func squareCoverView(_ track: Track, cornerRadius: CGFloat) -> some View {
         if theme.animatedCoversEnabled, let canvas = player.animatedCover, canvas.isSquare {
-            Color.clear
-                .overlay {
-                    LoopingVideoView(url: canvas.videoURL, isPaused: !player.isPlaying)
-                }
-                .clipped()
+            LoopingVideoView(url: canvas.videoURL, isPaused: !player.isPlaying)
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         } else {
             ArtworkImage(url: track.coverURL, cornerRadius: cornerRadius)
@@ -577,12 +569,12 @@ public struct FullPlayerView: View {
     }
 }
 
-// MARK: - Authentic Apple Music Capsule Slider
+// MARK: - Authentic Apple Music Capsule Slider (Progress & Volume — No Bulky Round Knob!)
 
 struct AppleMusicCapsuleSlider: View {
-    @Binding var value: Double
-    var trackHeight: CGFloat = 6
-    var expandedHeight: CGFloat = 11
+    @Binding var value: Double // 0.0 ... 1.0
+    var trackHeight: CGFloat = 6.5
+    var expandedHeight: CGFloat = 12
     var onEditingChanged: ((Bool) -> Void)? = nil
 
     @State private var isDragging: Bool = false
@@ -714,7 +706,7 @@ struct SoundQualitySheetView: View {
                 }
                 .listRowBackground(Color.white.opacity(0.06))
 
-                Section("Quality-Ranked Source Log") {
+                Section("Source Resolution Log") {
                     ForEach(player.lastAttempts) { attempt in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {

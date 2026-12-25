@@ -25,17 +25,7 @@ public final class AppState: ObservableObject {
     public let player: AudioPlayerEngine
     public let lyricsService: LyricsService
 
-    @Published public var selectedTab: AppTab = .home {
-        didSet {
-            lastScrollY = 0
-            if isTabBarMinimized {
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
-                    isTabBarMinimized = false
-                }
-            }
-        }
-    }
-    @Published public var isTabBarMinimized: Bool = false
+    @Published public var selectedTab: AppTab = .home
     @Published public var showFullPlayer: Bool = false
     @Published public var openFullPlayerInLyrics: Bool = false
     @Published public var showSettings: Bool = false
@@ -49,36 +39,6 @@ public final class AppState: ObservableObject {
     @Published public var isLoadingLibrary: Bool = false
     @Published public var homeError: String?
     @Published public var libraryError: String?
-    private var lastScrollY: CGFloat = 0
-
-    public func handleScrollOffset(_ y: CGFloat) {
-        guard y.isFinite else { return }
-        if y > -24 {
-            lastScrollY = y
-            if isTabBarMinimized {
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
-                    isTabBarMinimized = false
-                }
-            }
-            return
-        }
-        let delta = y - lastScrollY
-        if delta < -18 && y < -48 {
-            lastScrollY = y
-            if !isTabBarMinimized {
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
-                    isTabBarMinimized = true
-                }
-            }
-        } else if delta > 16 {
-            lastScrollY = y
-            if isTabBarMinimized {
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
-                    isTabBarMinimized = false
-                }
-            }
-        }
-    }
 
     public init() {
         let theme = ThemeManager()

@@ -27,8 +27,6 @@ public struct SearchView: View {
             } else if let res = results {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 16) {
-                        ScrollCollapseReader()
-
                         ScrollView(.horizontal, showsIndicators: false) {
                             ReveraGlassGroup(spacing: 8) {
                                 HStack(spacing: 8) {
@@ -111,10 +109,8 @@ public struct SearchView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
-                    .padding(.bottom, 136)
+                    .padding(.bottom, 92)
                 }
-                .coordinateSpace(name: "reveraScroll")
-                .onPreferenceChange(ScrollOffsetPreferenceKey.self) { app.handleScrollOffset($0) }
             } else {
                 VStack(spacing: 10) {
                     Spacer()

@@ -12,8 +12,6 @@ public struct HomeView: View {
     public var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 20) {
-                ScrollCollapseReader()
-
                 filterChipsRow
 
                 HomeLiveLyricsBanner()
@@ -45,10 +43,8 @@ public struct HomeView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 6)
-            .padding(.bottom, 136)
+            .padding(.bottom, 92)
         }
-        .coordinateSpace(name: "reveraScroll")
-        .onPreferenceChange(ScrollOffsetPreferenceKey.self) { app.handleScrollOffset($0) }
         .background(theme.background.ignoresSafeArea())
         .navigationTitle(app.homeFeed?.greeting ?? "Home")
         .navigationBarTitleDisplayMode(.large)
