@@ -203,7 +203,7 @@ public struct LosslessSourcesView: View {
                 tidalPrompt = prompt
                 tidalBusy = false
                 if let u = URL(string: prompt.verificationURL) {
-                    UIApplication.shared.open(u)
+                    _ = await UIApplication.shared.open(u)
                 }
                 for _ in 0..<45 {
                     try? await Task.sleep(nanoseconds: UInt64(prompt.intervalSeconds) * 1_000_000_000)
