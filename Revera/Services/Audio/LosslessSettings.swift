@@ -85,6 +85,9 @@ public struct LosslessConfigSnapshot: Sendable {
 
 @MainActor
 public final class LosslessSettings: ObservableObject {
+    public static let defaultQobuzEndpoint = "https://qbz-api.fly.dev"
+    public static let defaultTidalEndpoint = "https://hifi-api.thevolecitor.qzz.io"
+
     @Published public var providerOrder: [LosslessProviderKind] {
         didSet { saveOrder() }
     }
@@ -123,16 +126,20 @@ public final class LosslessSettings: ObservableObject {
     }
 
     public init() {
-        if let rawOrder = UserDefaults.standard.stringArray(forKey: "revera.lossless.order") {
+        let migratedV13 = UserDefaults.standard.bool(forKey: "revera.lossless.v13Migrated")
+
+        if migratedV13, let rawOrder = UserDefaults.standard.stringArray(forKey: "revera.lossless.order") {
             let parsed = rawOrder.compactMap(LosslessProviderKind.init(rawValue:))
             let missing = LosslessProviderKind.allCases.filter { !parsed.contains($0) }
             self.providerOrder = parsed + missing
         } else {
-            self.providerOrder = [.tidal, .qobuz, .amazonMusic, .youtubeMusic]
+            // Qobuz direct FLAC first (<250ms start), then Tidal Hi-Res FLAC, Amazon Music, and full-track YouTube HLS.
+            self.providerOrder = [.qobuz, .tidal, .amazonMusic, .youtubeMusic]
         }
 
         if let rawEnabled = UserDefaults.standard.stringArray(forKey: "revera.lossless.enabled") {
-            self.enabledProviders = Set(rawEnabled.compactMap(LosslessProviderKind.init(rawValue:)))
+            let parsed = Set(rawEnabled.compactMap(LosslessProviderKind.init(rawValue:)))
+            self.enabledProviders = parsed.isEmpty ? Set(LosslessProviderKind.allCases) : parsed
         } else {
             self.enabledProviders = Set(LosslessProviderKind.allCases)
         }
@@ -140,14 +147,23 @@ public final class LosslessSettings: ObservableObject {
         let rawQ = UserDefaults.standard.string(forKey: "revera.lossless.quality") ?? AudioQualityTier.hiRes.rawValue
         self.qualityTier = AudioQualityTier(rawValue: rawQ) ?? .hiRes
 
-        self.tidalEndpoint = UserDefaults.standard.string(forKey: "revera.lossless.tidalEndpoint") ?? ""
-        self.qobuzEndpoint = UserDefaults.standard.string(forKey: "revera.lossless.qobuzEndpoint") ?? ""
+        let savedTidal = (UserDefaults.standard.string(forKey: "revera.lossless.tidalEndpoint") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedQobuz = (UserDefaults.standard.string(forKey: "revera.lossless.qobuzEndpoint") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.tidalEndpoint = savedTidal.isEmpty ? Self.defaultTidalEndpoint : savedTidal
+        self.qobuzEndpoint = savedQobuz.isEmpty ? Self.defaultQobuzEndpoint : savedQobuz
         self.qobuzApiKey = UserDefaults.standard.string(forKey: "revera.lossless.qobuzApiKey") ?? ""
         self.amazonEndpoint = UserDefaults.standard.string(forKey: "revera.lossless.amazonEndpoint") ?? ""
         self.amazonApiKey = UserDefaults.standard.string(forKey: "revera.lossless.amazonApiKey") ?? ""
 
         self.tidalSession = Self.loadKeychain(TidalUserSession.self, account: "tidal.session")
         self.qobuzSession = Self.loadKeychain(QobuzUserSession.self, account: "qobuz.session")
+
+        if !migratedV13 {
+            UserDefaults.standard.set(true, forKey: "revera.lossless.v13Migrated")
+            saveOrder()
+            UserDefaults.standard.set(self.tidalEndpoint, forKey: "revera.lossless.tidalEndpoint")
+            UserDefaults.standard.set(self.qobuzEndpoint, forKey: "revera.lossless.qobuzEndpoint")
+        }
     }
 
     public func snapshot() -> LosslessConfigSnapshot {

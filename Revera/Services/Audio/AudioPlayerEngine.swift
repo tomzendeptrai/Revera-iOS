@@ -30,13 +30,20 @@ public final class AudioPlayerEngine: ObservableObject {
         didSet { player.volume = volume }
     }
     @Published public private(set) var activeStream: AudioStreamDescriptor?
+    @Published public private(set) var measuredBitrateKbps: Int?
+    @Published public private(set) var measuredStreamBytes: Int64?
+    @Published public private(set) var observedNetworkKbps: Int?
     @Published public private(set) var lastAttempts: [SourceAttemptLog] = []
     @Published public private(set) var playbackError: String?
     @Published public private(set) var animatedCover: CanvasMedia?
+    @Published public private(set) var currentLyrics: Lyrics?
+    @Published public private(set) var isLyricsLoading: Bool = false
+    @Published public private(set) var availableLyricsSources: [LyricsSourceInfo] = []
     @Published public var isCurrentTrackLiked: Bool = false
 
     private let resolver: AudioResolver
     private let animatedCoverService: AnimatedCoverService
+    private let lyricsService: LyricsService
     private let spotify: SpotifyClient
     private let theme: ThemeManager
 
@@ -53,17 +60,23 @@ public final class AudioPlayerEngine: ObservableObject {
 
     private var loadTask: Task<Void, Never>?
     private var canvasTask: Task<Void, Never>?
+    private var lyricsTask: Task<Void, Never>?
+    private var bitrateTask: Task<Void, Never>?
     private var lookaheadTask: Task<Void, Never>?
     private var currentArtworkImage: UIImage?
+    private var clockAnchorTrackTime: TimeInterval = 0
+    private var clockAnchorWallDate: Date = Date()
 
     public init(
         resolver: AudioResolver,
         animatedCoverService: AnimatedCoverService,
+        lyricsService: LyricsService,
         spotify: SpotifyClient,
         theme: ThemeManager
     ) {
         self.resolver = resolver
         self.animatedCoverService = animatedCoverService
+        self.lyricsService = lyricsService
         self.spotify = spotify
         self.theme = theme
         self.player.automaticallyWaitsToMinimizeStalling = true
@@ -82,7 +95,58 @@ public final class AudioPlayerEngine: ObservableObject {
         activeLoader?.cancelAll()
     }
 
-    // MARK: - Playback Controls
+    // MARK: - 60fps Smooth Playhead & Bitrate Formatting
+
+    public func smoothCurrentTime(at date: Date = Date()) -> TimeInterval {
+        guard isPlaying, !isLoading, player.timeControlStatus == .playing else {
+            return currentTime
+        }
+        let delta = max(0, min(0.35, date.timeIntervalSince(clockAnchorWallDate)))
+        return min(max(duration, 1), max(0, clockAnchorTrackTime + delta))
+    }
+
+    public static func formatKbps(_ kbps: Int) -> String {
+        if kbps >= 1000 {
+            let thousands = kbps / 1000
+            let rem = kbps % 1000
+            return String(format: "%d,%03d kbps", thousands, rem)
+        }
+        return "\(kbps) kbps"
+    }
+
+    /// Compact quality + live measured bitrate label shown under the Now Playing progress bar.
+    public var compactQualityBadge: String {
+        guard let s = activeStream else {
+            return isLoading ? "Resolving..." : "Audio"
+        }
+        var parts: [String] = [s.providerName]
+        if let codec = s.codec?.uppercased(), !codec.isEmpty {
+            if let bd = s.bitDepth, let sr = s.sampleRate, codec == "FLAC" {
+                let khz = Double(sr) / 1000.0
+                let srText = khz.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(khz))" : String(format: "%.1f", khz)
+                parts.append("\(codec) \(bd)-bit/\(srText)kHz")
+            } else {
+                parts.append(codec)
+            }
+        }
+        if let kbps = measuredBitrateKbps, kbps > 0 {
+            parts.append(Self.formatKbps(kbps))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public func selectLyricsSource(_ sourceId: String) {
+        guard let track = currentTrack else { return }
+        lyricsTask?.cancel()
+        isLyricsLoading = true
+        lyricsTask = Task { [weak self] in
+            guard let self else { return }
+            let fetched = await self.lyricsService.fetchFrom(sourceId: sourceId, track: track)
+            guard !Task.isCancelled, self.currentTrack?.uri == track.uri else { return }
+            if let fetched { self.currentLyrics = fetched }
+            self.isLyricsLoading = false
+        }
+    }
 
     public func play(track: Track, inQueue tracks: [Track]? = nil, contextName: String = "Queue") {
         self.contextName = contextName
@@ -116,12 +180,16 @@ public final class AudioPlayerEngine: ObservableObject {
         if isPlaying {
             player.pause()
             isPlaying = false
+            clockAnchorTrackTime = currentTime
+            clockAnchorWallDate = Date()
         } else {
             if player.currentItem == nil || playbackError != nil, currentTrack != nil {
                 startCurrentTrack()
                 return
             }
             try? AVAudioSession.sharedInstance().setActive(true)
+            clockAnchorTrackTime = currentTime
+            clockAnchorWallDate = Date()
             player.play()
             isPlaying = true
         }
@@ -139,8 +207,15 @@ public final class AudioPlayerEngine: ObservableObject {
     public func seek(to seconds: TimeInterval) {
         let clamped = max(0, min(seconds, max(duration, 0)))
         currentTime = clamped
-        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 1000)) { [weak self] _ in
-            Task { @MainActor in self?.updateNowPlayingInfo() }
+        clockAnchorTrackTime = clamped
+        clockAnchorWallDate = Date()
+        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.clockAnchorTrackTime = self.player.currentTime().seconds.isFinite ? self.player.currentTime().seconds : clamped
+                self.clockAnchorWallDate = Date()
+                self.updateNowPlayingInfo()
+            }
         }
     }
 
@@ -210,6 +285,8 @@ public final class AudioPlayerEngine: ObservableObject {
 
         loadTask?.cancel()
         canvasTask?.cancel()
+        lyricsTask?.cancel()
+        bitrateTask?.cancel()
         lookaheadTask?.cancel()
         itemStatusObs?.invalidate()
         itemStatusObs = nil
@@ -218,12 +295,20 @@ public final class AudioPlayerEngine: ObservableObject {
 
         currentTrack = track
         currentTime = 0
+        clockAnchorTrackTime = 0
+        clockAnchorWallDate = Date()
         duration = max(track.durationSeconds, 1)
         isLoading = true
         isPlaying = false
         playbackError = nil
         activeStream = nil
+        measuredBitrateKbps = nil
+        measuredStreamBytes = nil
+        observedNetworkKbps = nil
         animatedCover = nil
+        currentLyrics = nil
+        isLyricsLoading = true
+        availableLyricsSources = []
         currentArtworkImage = nil
         pendingCandidates = []
         candidateIndex = 0
@@ -253,6 +338,23 @@ public final class AudioPlayerEngine: ObservableObject {
                     self.animatedCover = media
                 }
             }
+        }
+
+        // Fetch synced word-by-word lyrics immediately so Home, MiniPlayer, and FullPlayer inline preview have them ready.
+        lyricsTask = Task { [weak self] in
+            guard let self else { return }
+            let srcs = await self.lyricsService.availableSources(for: track, geniusEnabled: self.theme.geniusLyricsEnabled)
+            guard !Task.isCancelled, self.currentTrack?.uri == track.uri else { return }
+            self.availableLyricsSources = srcs
+            let best = await self.lyricsService.fetchBest(
+                for: track,
+                wordSyncFirst: self.theme.wordByWordLyrics,
+                extraSources: self.theme.extraLyricsSources,
+                geniusEnabled: self.theme.geniusLyricsEnabled
+            )
+            guard !Task.isCancelled, self.currentTrack?.uri == track.uri else { return }
+            self.currentLyrics = best
+            self.isLyricsLoading = false
         }
 
         loadTask = Task { [weak self] in
@@ -317,10 +419,16 @@ public final class AudioPlayerEngine: ObservableObject {
 
             try? AVAudioSession.sharedInstance().setActive(true)
             activeStream = desc
+            measuredBitrateKbps = nil
+            measuredStreamBytes = nil
+            observedNetworkKbps = nil
             player.replaceCurrentItem(with: item)
             player.volume = volume
+            clockAnchorTrackTime = 0
+            clockAnchorWallDate = Date()
             player.play()
             isPlaying = true
+            startBitrateMeasurement(for: desc, item: item, track: track)
             updateNowPlayingInfo()
         } catch {
             lastAttempts.append(SourceAttemptLog(sourceName: desc.providerName, outcome: "prepare-error", elapsedMs: 0, detail: error.localizedDescription))
@@ -410,15 +518,24 @@ public final class AudioPlayerEngine: ObservableObject {
     }
 
     private func attachObservers() {
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 1000)
+        let interval = CMTime(seconds: 0.08, preferredTimescale: 1000)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor in
                 guard let self else { return }
                 let sec = time.seconds
-                if sec.isFinite && sec >= 0 { self.currentTime = sec }
-                if let itemDur = self.player.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
-                    self.duration = itemDur
+                if sec.isFinite && sec >= 0 {
+                    self.currentTime = sec
+                    self.clockAnchorTrackTime = sec
+                    self.clockAnchorWallDate = Date()
                 }
+                if let itemDur = self.player.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
+                    let prevDur = self.duration
+                    self.duration = itemDur
+                    if abs(prevDur - itemDur) > 0.5, let bytes = self.measuredStreamBytes, bytes > 0 {
+                        self.measuredBitrateKbps = Int(((Double(bytes) * 8.0) / max(itemDur, 1.0) / 1000.0).rounded())
+                    }
+                }
+                self.refreshAccessLogBitrate()
             }
         }
 
@@ -518,6 +635,102 @@ public final class AudioPlayerEngine: ObservableObject {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    // MARK: - True Stream Bitrate Measurement (File / Content-Range / HLS AccessLog)
+
+    private func startBitrateMeasurement(for desc: AudioStreamDescriptor, item: AVPlayerItem, track: Track) {
+        bitrateTask?.cancel()
+
+        // 1. Local remuxed DASH-FLAC file -> exact file size on disk.
+        if let localURL = (item.asset as? AVURLAsset)?.url, localURL.isFileURL {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path),
+               let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0 {
+                let dur = max(duration, track.durationSeconds, 1)
+                self.measuredStreamBytes = size
+                self.measuredBitrateKbps = Int(((Double(size) * 8.0) / dur / 1000.0).rounded())
+            }
+            return
+        }
+
+        guard let remoteURL = desc.url else { return }
+        let isHLS = desc.mimeType?.lowercased().contains("mpegurl") == true || remoteURL.pathExtension.lowercased() == "m3u8"
+        if isHLS {
+            // HLS bitrate is updated dynamically from AVPlayerItem.accessLog() as segments arrive.
+            return
+        }
+
+        // Check `clen` query param first if present.
+        if let comps = URLComponents(url: remoteURL, resolvingAgainstBaseURL: false),
+           let clenStr = comps.queryItems?.first(where: { $0.name == "clen" })?.value,
+           let clen = Int64(clenStr), clen > 0 {
+            let dur = max(duration, track.durationSeconds, 1)
+            self.measuredStreamBytes = clen
+            self.measuredBitrateKbps = Int(((Double(clen) * 8.0) / dur / 1000.0).rounded())
+            return
+        }
+
+        // 2. Direct HTTPS FLAC / M4A / MP3 stream -> 2-byte Range GET to read exact Content-Range total bytes.
+        let trackUri = track.uri
+        let headers = desc.headers
+        let fallbackDur = max(duration, track.durationSeconds, 1)
+        bitrateTask = Task { [weak self] in
+            var req = URLRequest(url: remoteURL)
+            req.timeoutInterval = 8
+            req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+            guard let (_, resp) = try? await URLSession.shared.data(for: req),
+                  !Task.isCancelled,
+                  let http = resp as? HTTPURLResponse else { return }
+
+            var totalBytes: Int64?
+            if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+               let slash = cr.split(separator: "/").last,
+               let parsed = Int64(slash), parsed > 0 {
+                totalBytes = parsed
+            } else if http.statusCode == 200, http.expectedContentLength > 0 {
+                totalBytes = http.expectedContentLength
+            }
+
+            guard let bytes = totalBytes, bytes > 0 else { return }
+            await MainActor.run {
+                guard let self, self.currentTrack?.uri == trackUri else { return }
+                let dur = max(self.duration, fallbackDur, 1)
+                self.measuredStreamBytes = bytes
+                self.measuredBitrateKbps = Int(((Double(bytes) * 8.0) / dur / 1000.0).rounded())
+            }
+        }
+    }
+
+    private func refreshAccessLogBitrate() {
+        guard let events = player.currentItem?.accessLog()?.events, !events.isEmpty else { return }
+        var totalBytes: Int64 = 0
+        var totalSegDur: Double = 0
+        for ev in events {
+            if ev.numberOfBytesTransferred > 0 { totalBytes += ev.numberOfBytesTransferred }
+            if ev.segmentsDownloadedDuration > 0 { totalSegDur += ev.segmentsDownloadedDuration }
+        }
+        if let last = events.last {
+            if last.observedBitrate > 0 && last.observedBitrate.isFinite {
+                let netKbps = Int((last.observedBitrate / 1000.0).rounded())
+                if netKbps > 0 && self.observedNetworkKbps != netKbps {
+                    self.observedNetworkKbps = netKbps
+                }
+            }
+            if measuredStreamBytes == nil {
+                if totalBytes > 0 && totalSegDur >= 2.0 {
+                    let segKbps = Int(((Double(totalBytes) * 8.0) / totalSegDur / 1000.0).rounded())
+                    if segKbps > 16 && segKbps < 10_000 && self.measuredBitrateKbps != segKbps {
+                        self.measuredBitrateKbps = segKbps
+                    }
+                } else if last.indicatedBitrate > 0 && last.indicatedBitrate.isFinite {
+                    let indKbps = Int((last.indicatedBitrate / 1000.0).rounded())
+                    if indKbps > 16 && indKbps < 10_000 && self.measuredBitrateKbps != indKbps {
+                        self.measuredBitrateKbps = indKbps
+                    }
+                }
+            }
+        }
     }
 }
 

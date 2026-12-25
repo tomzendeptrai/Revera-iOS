@@ -102,11 +102,17 @@ public struct LosslessSourcesView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Custom Tidal hifi-api Server (Optional)").font(.caption).foregroundStyle(theme.muted)
-                    TextField("https://your-hifi-api.example.com", text: $lossless.tidalEndpoint)
+                    Text("Tidal HiFi API Server").font(.caption).foregroundStyle(theme.muted)
+                    TextField("https://hifi-api.thevolecitor.qzz.io", text: $lossless.tidalEndpoint)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
+                    if lossless.tidalEndpoint != LosslessSettings.defaultTidalEndpoint {
+                        Button("Use Built-in Tidal Lossless Server") {
+                            lossless.tidalEndpoint = LosslessSettings.defaultTidalEndpoint
+                        }
+                        .font(.caption)
+                    }
                 }
             }
             .listRowBackground(Color.white.opacity(0.06))
@@ -143,12 +149,18 @@ public struct LosslessSourcesView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Custom Qobuz REST API Server (Optional)").font(.caption).foregroundStyle(theme.muted)
-                    TextField("https://your-qobuz-api.example.com", text: $lossless.qobuzEndpoint)
+                    Text("Qobuz Lossless API Server").font(.caption).foregroundStyle(theme.muted)
+                    TextField("https://qbz-api.fly.dev", text: $lossless.qobuzEndpoint)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
                     SecureField("API Key (optional)", text: $lossless.qobuzApiKey)
+                    if lossless.qobuzEndpoint != LosslessSettings.defaultQobuzEndpoint {
+                        Button("Use Built-in Qobuz 24-bit Server") {
+                            lossless.qobuzEndpoint = LosslessSettings.defaultQobuzEndpoint
+                        }
+                        .font(.caption)
+                    }
                 }
             }
             .listRowBackground(Color.white.opacity(0.06))
@@ -181,17 +193,17 @@ public struct LosslessSourcesView: View {
         switch kind {
         case .tidal:
             if lossless.tidalSession != nil { return "Account connected · Native FLAC" }
-            if !lossless.tidalEndpoint.isEmpty { return "Custom hifi-api server configured" }
+            if !lossless.tidalEndpoint.isEmpty { return "Ready · Hi-Res / CD FLAC (\(URL(string: lossless.tidalEndpoint)?.host ?? "server"))" }
             return "Tap below to sign in or set server"
         case .qobuz:
             if lossless.qobuzSession != nil { return "Account connected · Native FLAC" }
-            if !lossless.qobuzEndpoint.isEmpty { return "Custom Qobuz server configured" }
+            if !lossless.qobuzEndpoint.isEmpty { return "Ready · Hi-Res 24-bit FLAC (\(URL(string: lossless.qobuzEndpoint)?.host ?? "server"))" }
             return "Tap below to sign in or set server"
         case .amazonMusic:
             if !lossless.amazonEndpoint.isEmpty { return "Custom Amazon Music server configured" }
-            return "Set Mornye-compatible server below"
+            return "Optional · Set Mornye-compatible server below"
         case .youtubeMusic:
-            return "Ready · Built-in Ad-Free Direct M4A / HLS"
+            return "Ready · Full-Track Apple HLS (No 1-min cutoff)"
         }
     }
 

@@ -127,7 +127,10 @@ struct LiquidGlassMiniPlayerAccessory: View {
                     if placement != .inline {
                         HStack(spacing: 4) {
                             Text(track.artistDisplay)
-                            if let stream = player.activeStream, stream.isLossless {
+                            if let kbps = player.measuredBitrateKbps, kbps > 0 {
+                                Text("· \(player.activeStream?.isLossless == true ? "FLAC " : "")\(AudioPlayerEngine.formatKbps(kbps))")
+                                    .fontWeight(.semibold)
+                            } else if let stream = player.activeStream, stream.isLossless {
                                 Text("· FLAC")
                                     .fontWeight(.semibold)
                             }
@@ -211,7 +214,10 @@ struct LegacyFloatingMiniPlayer: View {
                             .lineLimit(1)
                         HStack(spacing: 4) {
                             Text(track.artistDisplay)
-                            if let stream = player.activeStream, stream.isLossless {
+                            if let kbps = player.measuredBitrateKbps, kbps > 0 {
+                                Text("· \(player.activeStream?.isLossless == true ? "FLAC " : "")\(AudioPlayerEngine.formatKbps(kbps))")
+                                    .foregroundStyle(theme.accent)
+                            } else if let stream = player.activeStream, stream.isLossless {
                                 Text("· FLAC")
                                     .foregroundStyle(theme.accent)
                             }

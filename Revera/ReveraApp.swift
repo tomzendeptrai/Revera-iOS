@@ -40,12 +40,15 @@ struct RootContainerView: View {
             }
         }
         .tint(theme.accent)
-        .fullScreenCover(isPresented: $app.showFullPlayer) {
+        .sheet(isPresented: $app.showFullPlayer) {
             FullPlayerView()
                 .environmentObject(app)
                 .environmentObject(theme)
                 .environmentObject(player)
                 .environmentObject(app.losslessSettings)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $app.showSettings) {
             NavigationStack {

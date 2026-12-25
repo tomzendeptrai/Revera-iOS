@@ -144,9 +144,9 @@ public enum DashFlacRemuxer {
 
         try fh.write(contentsOf: buildFlacHeader(streamInfo: streamInfo))
 
-        // Fetch segments in batches of 4 in parallel and write strictly in order.
+        // Fetch segments in batches of 6 in parallel and write strictly in order.
         let numbers = Array(mpd.startNumber..<(mpd.startNumber + mpd.segmentCount))
-        let batchSize = 4
+        let batchSize = 6
         var idx = 0
         while idx < numbers.count {
             let batch = Array(numbers[idx..<min(idx + batchSize, numbers.count)])

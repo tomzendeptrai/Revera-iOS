@@ -27,6 +27,7 @@ public final class AppState: ObservableObject {
 
     @Published public var selectedTab: AppTab = .home
     @Published public var showFullPlayer: Bool = false
+    @Published public var openFullPlayerInLyrics: Bool = false
     @Published public var showSettings: Bool = false
     @Published public var showLogin: Bool = false
 
@@ -46,8 +47,14 @@ public final class AppState: ObservableObject {
         let losslessSettings = LosslessSettings()
         let resolver = AudioResolver(spotify: spotify, settings: losslessSettings)
         let animatedCovers = AnimatedCoverService(spotify: spotify)
-        let player = AudioPlayerEngine(resolver: resolver, animatedCoverService: animatedCovers, spotify: spotify, theme: theme)
         let lyricsService = LyricsService(spotify: spotify)
+        let player = AudioPlayerEngine(
+            resolver: resolver,
+            animatedCoverService: animatedCovers,
+            lyricsService: lyricsService,
+            spotify: spotify,
+            theme: theme
+        )
 
         self.theme = theme
         self.auth = auth

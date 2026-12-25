@@ -10,8 +10,10 @@ public struct HomeView: View {
 
     public var body: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 18) {
                 filterChipsRow
+
+                HomeLiveLyricsBanner()
 
                 if app.isLoadingHome && app.homeFeed == nil {
                     HStack {

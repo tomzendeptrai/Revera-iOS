@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Built-in zero-config Ad-Free Audio provider via YouTube Music InnerTube (IOS client -> direct AVPlayer M4A + HLS fallback, zero proxy overhead).
+// Built-in zero-config Ad-Free Full-Track Audio provider via YouTube Music InnerTube (Apple visionOS HLS + adaptive M4A fallback).
+// Uses youtubei.googleapis.com VISIONOS 1.02 HLS manifest so AVPlayer plays 100% of the track without the 1-minute mobile range cap.
 
 import Foundation
 
 public actor YouTubeMusicProvider {
+    private static let googleApiBase = "https://youtubei.googleapis.com/youtubei/v1/"
+    private static let visionUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+
     private let session: URLSession
+    private var cachedVisitor: (data: String, expiresAt: Date)?
 
     public init(session: URLSession = .shared) {
         self.session = session
@@ -20,19 +25,25 @@ public actor YouTubeMusicProvider {
             return ([], "not-found")
         }
 
-        let streams = await fetchIOSClientStreams(videoId: videoId)
-        if streams.isEmpty { return ([], "no-playable-format") }
-        return (streams, "found")
+        let streams = await fetchVisionOSStreams(videoId: videoId)
+        if !streams.isEmpty {
+            return (streams, "found")
+        }
+
+        let fallback = await fetchIOSClientStreams(videoId: videoId)
+        if fallback.isEmpty { return ([], "no-playable-format") }
+        return (fallback, "found")
     }
 
+    // MARK: - Search
+
     private func findVideoId(query: String, targetDurationSec: Int) async -> String? {
-        // 1. YouTube Music WEB_REMIX search (Songs filter first, then unfiltered).
         for params in ["EgWKAQIIAWoMEAMQBBAJEAoQBRAV", nil] as [String?] {
             var body: [String: Any] = [
                 "context": [
                     "client": [
                         "clientName": "WEB_REMIX",
-                        "clientVersion": "1.20251103.01.00",
+                        "clientVersion": "1.20251013.03.00",
                         "hl": "en",
                         "gl": "US"
                     ]
@@ -50,8 +61,8 @@ public actor YouTubeMusicProvider {
             req.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
             req.setValue("https://music.youtube.com/", forHTTPHeaderField: "Referer")
             req.setValue("67", forHTTPHeaderField: "X-YouTube-Client-Name")
-            req.setValue("1.20251103.01.00", forHTTPHeaderField: "X-YouTube-Client-Version")
-            req.setValue(SpotifyAuthManager.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("1.20251013.03.00", forHTTPHeaderField: "X-YouTube-Client-Version")
+            req.setValue(Self.visionUserAgent, forHTTPHeaderField: "User-Agent")
 
             if let (data, resp) = try? await session.data(for: req),
                (resp as? HTTPURLResponse)?.statusCode == 200,
@@ -63,7 +74,6 @@ public actor YouTubeMusicProvider {
             }
         }
 
-        // 2. Fallback: standard YouTube WEB search ("<song> <artist> official audio").
         let webBody: [String: Any] = [
             "context": [
                 "client": [
@@ -82,7 +92,7 @@ public actor YouTubeMusicProvider {
             req.httpBody = payload
             req.timeoutInterval = 10
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue(SpotifyAuthManager.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue(Self.visionUserAgent, forHTTPHeaderField: "User-Agent")
             if let (data, resp) = try? await session.data(for: req),
                (resp as? HTTPURLResponse)?.statusCode == 200,
                let root = try? JSONSerialization.jsonObject(with: data) {
@@ -91,6 +101,175 @@ public actor YouTubeMusicProvider {
                     return best
                 }
             }
+        }
+        return nil
+    }
+
+    // MARK: - Apple visionOS Full-Track HLS Extractor (No 1-Minute Cutoff)
+
+    private func visionClientContext(visitorData: String?) -> [String: Any] {
+        var client: [String: Any] = [
+            "clientName": "VISIONOS",
+            "clientVersion": "1.02",
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice17,1",
+            "osName": "visionOS",
+            "osVersion": "26.5.23O471",
+            "platform": "MOBILE",
+            "hl": "en",
+            "gl": "US",
+            "utcOffsetMinutes": 0
+        ]
+        if let visitorData, !visitorData.isEmpty {
+            client["visitorData"] = visitorData
+        }
+        return client
+    }
+
+    private func obtainVisitorData() async -> String? {
+        if let cached = cachedVisitor, cached.expiresAt > Date() {
+            return cached.data
+        }
+        guard let url = URL(string: "\(Self.googleApiBase)visitor_id?prettyPrint=false"),
+              let payload = try? JSONSerialization.data(withJSONObject: ["context": ["client": visionClientContext(visitorData: nil)]]) else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = payload
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.visionUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("2", forHTTPHeaderField: "X-Goog-Api-Format-Version")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let vd = (json["responseContext"] as? [String: Any])?["visitorData"] as? String,
+              !vd.isEmpty else {
+            return nil
+        }
+        cachedVisitor = (vd, Date().addingTimeInterval(3300))
+        return vd
+    }
+
+    private func fetchVisionOSStreams(videoId: String) async -> [AudioStreamDescriptor] {
+        guard let vd = await obtainVisitorData() else { return [] }
+        let tNonce = Self.randomNonce(12)
+        let cpn = Self.randomNonce(16)
+        guard let url = URL(string: "\(Self.googleApiBase)player?prettyPrint=false&id=\(videoId)&t=\(tNonce)") else {
+            return []
+        }
+        let body: [String: Any] = [
+            "context": ["client": visionClientContext(visitorData: vd)],
+            "videoId": videoId,
+            "cpn": cpn,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        ]
+        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return [] }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = payload
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.visionUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("2", forHTTPHeaderField: "X-Goog-Api-Format-Version")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let streaming = root["streamingData"] as? [String: Any] else { return [] }
+
+        let expireSec = Double(streaming["expiresInSeconds"] as? String ?? "1800") ?? 1800
+        let exp = Date().addingTimeInterval(min(expireSec, 1800))
+        var out: [AudioStreamDescriptor] = []
+
+        // Primary: Native Apple HLS manifest (plays 100% of track from 0:00 to end in AVPlayer without any 1 MB cap!).
+        if let hlsStr = streaming["hlsManifestUrl"] as? String, let hlsURL = URL(string: hlsStr) {
+            if let audioOnlyHLS = await extractAudioOnlyHLSPlaylist(from: hlsURL) {
+                out.append(AudioStreamDescriptor(
+                    url: audioOnlyHLS,
+                    dashManifestBase64: nil,
+                    headers: [:],
+                    mimeType: "application/x-mpegURL",
+                    codec: "aac",
+                    bitDepth: nil,
+                    sampleRate: 44_100,
+                    sourceText: "AAC · Full Track HLS",
+                    providerId: "ytmusic",
+                    providerName: "YouTube Music",
+                    expiresAt: exp
+                ))
+            }
+            out.append(AudioStreamDescriptor(
+                url: hlsURL,
+                dashManifestBase64: nil,
+                headers: [:],
+                mimeType: "application/x-mpegURL",
+                codec: "aac",
+                bitDepth: nil,
+                sampleRate: 44_100,
+                sourceText: "HLS · Ad-Free",
+                providerId: "ytmusic",
+                providerName: "YouTube Music",
+                expiresAt: exp
+            ))
+        }
+
+        // Secondary: adaptive audio/mp4 fallback.
+        let adaptive = (streaming["adaptiveFormats"] as? [[String: Any]]) ?? []
+        let mp4Audio = adaptive.filter {
+            ($0["mimeType"] as? String ?? "").lowercased().hasPrefix("audio/mp4") && ($0["url"] as? String) != nil
+        }.sorted {
+            (($0["bitrate"] as? NSNumber)?.intValue ?? 0) > (($1["bitrate"] as? NSNumber)?.intValue ?? 0)
+        }
+        if let best = mp4Audio.first, let urlStr = best["url"] as? String, let streamURL = URL(string: urlStr) {
+            let kbps = ((best["bitrate"] as? NSNumber)?.intValue ?? 128_000) / 1000
+            let sr = Int(best["audioSampleRate"] as? String ?? "") ?? 44_100
+            out.append(AudioStreamDescriptor(
+                url: streamURL,
+                dashManifestBase64: nil,
+                headers: ["User-Agent": Self.visionUserAgent],
+                mimeType: "audio/mp4",
+                codec: "aac",
+                bitDepth: nil,
+                sampleRate: sr,
+                sourceText: "AAC · \(kbps) kbps",
+                providerId: "ytmusic",
+                providerName: "YouTube Music",
+                expiresAt: exp
+            ))
+        }
+
+        return out
+    }
+
+    /// Parses `#EXT-X-MEDIA:TYPE=AUDIO,...,URI="..."` out of YouTube's master HLS M3U8 so AVPlayer streams pure audio segments without video overhead.
+    private func extractAudioOnlyHLSPlaylist(from masterURL: URL) async -> URL? {
+        var req = URLRequest(url: masterURL)
+        req.timeoutInterval = 6
+        req.setValue(Self.visionUserAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let m3u8 = String(data: data, encoding: .utf8) else { return nil }
+
+        var audioURIs: [String] = []
+        for line in m3u8.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("#EXT-X-MEDIA:") else { continue }
+            if trimmed.contains("hls_timedtext") || trimmed.contains("TYPE=SUBTITLES") { continue }
+            if let r = trimmed.range(of: #"URI="([^"]+)""#, options: .regularExpression) {
+                let match = String(trimmed[r])
+                let uri = match.replacingOccurrences(of: "URI=\"", with: "").replacingOccurrences(of: "\"", with: "")
+                if uri.hasPrefix("https://") {
+                    audioURIs.append(uri)
+                }
+            }
+        }
+        // YouTube places higher-quality AAC (`234`) after HE-AAC (`233`).
+        if let bestURI = audioURIs.last {
+            return URL(string: bestURI)
         }
         return nil
     }
@@ -119,7 +298,7 @@ public actor YouTubeMusicProvider {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.httpBody = payload
-        req.timeoutInterval = 12
+        req.timeoutInterval = 10
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
 
@@ -132,72 +311,35 @@ public actor YouTubeMusicProvider {
         let exp = Date().addingTimeInterval(min(expireSec, 1800))
         var out: [AudioStreamDescriptor] = []
 
-        // Candidate 1: Direct audio/mp4 adaptive stream (highest bitrate first).
-        // Pass empty headers so AVPlayer plays natively without any proxy/HEAD-403 issue!
+        if let hlsStr = streaming["hlsManifestUrl"] as? String, let hlsURL = URL(string: hlsStr) {
+            out.append(AudioStreamDescriptor(
+                url: hlsURL, dashManifestBase64: nil, headers: [:],
+                mimeType: "application/x-mpegURL", codec: "aac", bitDepth: nil, sampleRate: 44_100,
+                sourceText: "HLS · Ad-Free", providerId: "ytmusic", providerName: "YouTube Music", expiresAt: exp
+            ))
+        }
+
         let adaptive = (streaming["adaptiveFormats"] as? [[String: Any]]) ?? []
-        let mp4Audio = adaptive.filter { fmt in
-            let mime = (fmt["mimeType"] as? String ?? "").lowercased()
-            return mime.hasPrefix("audio/mp4") && (fmt["url"] as? String) != nil
+        let mp4Audio = adaptive.filter {
+            ($0["mimeType"] as? String ?? "").lowercased().hasPrefix("audio/mp4") && ($0["url"] as? String) != nil
         }.sorted {
             (($0["bitrate"] as? NSNumber)?.intValue ?? 0) > (($1["bitrate"] as? NSNumber)?.intValue ?? 0)
         }
-
-        for best in mp4Audio.prefix(2) {
-            if let urlStr = best["url"] as? String, let streamURL = URL(string: urlStr) {
-                let kbps = ((best["bitrate"] as? NSNumber)?.intValue ?? 128_000) / 1000
-                let sr = Int(best["audioSampleRate"] as? String ?? "") ?? 44_100
-                out.append(AudioStreamDescriptor(
-                    url: streamURL,
-                    dashManifestBase64: nil,
-                    headers: [:],
-                    mimeType: "audio/mp4",
-                    codec: "aac",
-                    bitDepth: nil,
-                    sampleRate: sr,
-                    sourceText: "AAC · \(kbps) kbps · Ad-Free",
-                    providerId: "ytmusic",
-                    providerName: "YouTube Music",
-                    expiresAt: exp
-                ))
-            }
-        }
-
-        // Candidate 2: Native Apple HLS manifest fallback (100% natively supported by AVPlayer).
-        if let hlsStr = streaming["hlsManifestUrl"] as? String, let hlsURL = URL(string: hlsStr) {
+        if let best = mp4Audio.first, let urlStr = best["url"] as? String, let streamURL = URL(string: urlStr) {
+            let kbps = ((best["bitrate"] as? NSNumber)?.intValue ?? 128_000) / 1000
+            let sr = Int(best["audioSampleRate"] as? String ?? "") ?? 44_100
             out.append(AudioStreamDescriptor(
-                url: hlsURL,
-                dashManifestBase64: nil,
-                headers: [:],
-                mimeType: "application/x-mpegURL",
-                codec: "aac",
-                bitDepth: nil,
-                sampleRate: 44_100,
-                sourceText: "HLS · Ad-Free",
-                providerId: "ytmusic",
-                providerName: "YouTube Music",
-                expiresAt: exp
-            ))
-        }
-
-        // Candidate 3: Progressive MP4 fallback (itag 18) if adaptive audio fails on older iOS.
-        let progressive = (streaming["formats"] as? [[String: Any]]) ?? []
-        if let prog = progressive.first(where: { ($0["mimeType"] as? String ?? "").lowercased().hasPrefix("video/mp4") && ($0["url"] as? String) != nil }),
-           let urlStr = prog["url"] as? String, let progURL = URL(string: urlStr) {
-            out.append(AudioStreamDescriptor(
-                url: progURL,
-                dashManifestBase64: nil,
-                headers: [:],
-                mimeType: "video/mp4",
-                codec: "aac",
-                bitDepth: nil,
-                sampleRate: 44_100,
-                sourceText: "MP4 · Ad-Free",
-                providerId: "ytmusic",
-                providerName: "YouTube Music",
-                expiresAt: exp
+                url: streamURL, dashManifestBase64: nil, headers: [:],
+                mimeType: "audio/mp4", codec: "aac", bitDepth: nil, sampleRate: sr,
+                sourceText: "AAC · \(kbps) kbps", providerId: "ytmusic", providerName: "YouTube Music", expiresAt: exp
             ))
         }
         return out
+    }
+
+    private static func randomNonce(_ length: Int) -> String {
+        let chars = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+        return String((0..<length).map { _ in chars.randomElement()! })
     }
 
     // MARK: - Candidate Parsing

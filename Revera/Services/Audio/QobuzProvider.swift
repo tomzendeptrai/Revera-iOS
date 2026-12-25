@@ -87,27 +87,43 @@ public actor QobuzProvider {
     }
 
     private func findQobuzTrackId(track: Track, appId: String, userAuthToken: String?, customEndpoint: String, apiKey: String) async -> Int64? {
-        let clean = LyricsParsers.cleanTitle(track.name)
-        let queries = [track.isrc, "\(clean) \(track.primaryArtist)"].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let base = customEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
-        for q in queries {
-            let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
-            if let url = URL(string: "https://www.qobuz.com/api.json/0.2/track/search?query=\(enc)&limit=8&app_id=\(appId)") {
+        // 1. Direct ISRC lookup on Eclipse Qobuz API (`/qobuz/tracks/find-by-isrc/{isrc}`).
+        if !base.isEmpty, let isrc = track.isrc?.trimmingCharacters(in: .whitespacesAndNewlines), !isrc.isEmpty {
+            let encIsrc = isrc.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? isrc
+            if let url = URL(string: "\(base)/qobuz/tracks/find-by-isrc/\(encIsrc)") {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 8
-                req.setValue(appId, forHTTPHeaderField: "X-App-Id")
-                if let tok = userAuthToken, !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-User-Auth-Token") }
+                if !apiKey.isEmpty { req.setValue(apiKey, forHTTPHeaderField: "X-API-Key") }
                 if let (data, resp) = try? await session.data(for: req),
                    (resp as? HTTPURLResponse)?.statusCode == 200,
                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let items = (json["tracks"] as? [String: Any])?["items"] as? [[String: Any]],
-                   let id = pickBestMatch(items: items, track: track) {
+                   let id = (json["id"] as? NSNumber)?.int64Value {
                     return id
                 }
             }
-            if !customEndpoint.isEmpty {
-                let base = customEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                if let url = URL(string: "\(base)/search?q=\(enc)&type=track") {
+        }
+
+        let clean = LyricsParsers.cleanTitle(track.name)
+        let folded = "\(clean) \(track.primaryArtist)".folding(options: .diacriticInsensitive, locale: .current)
+        var seenQ = Set<String>()
+        let queries = [
+            track.isrc,
+            "\(clean) \(track.primaryArtist)",
+            folded
+        ].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && seenQ.insert($0).inserted }
+
+        for q in queries {
+            let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
+
+            // 2. Eclipse Qobuz & qobuz-rest-api search routes.
+            if !base.isEmpty {
+                for searchURLStr in [
+                    "\(base)/qobuz/search/tracks?q=\(enc)&limit=8",
+                    "\(base)/search?q=\(enc)&type=track&limit=8"
+                ] {
+                    guard let url = URL(string: searchURLStr) else { continue }
                     var req = URLRequest(url: url)
                     req.timeoutInterval = 8
                     if !apiKey.isEmpty { req.setValue(apiKey, forHTTPHeaderField: "X-API-Key") }
@@ -119,6 +135,21 @@ public actor QobuzProvider {
                             ?? (json["items"] as? [[String: Any]]) ?? []
                         if let id = pickBestMatch(items: items, track: track) { return id }
                     }
+                }
+            }
+
+            // 3. Official Qobuz catalog search when app_id / user token is valid.
+            if let url = URL(string: "https://www.qobuz.com/api.json/0.2/track/search?query=\(enc)&limit=8&app_id=\(appId)") {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 8
+                req.setValue(appId, forHTTPHeaderField: "X-App-Id")
+                if let tok = userAuthToken, !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-User-Auth-Token") }
+                if let (data, resp) = try? await session.data(for: req),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let items = (json["tracks"] as? [String: Any])?["items"] as? [[String: Any]],
+                   let id = pickBestMatch(items: items, track: track) {
+                    return id
                 }
             }
         }
@@ -165,6 +196,7 @@ public actor QobuzProvider {
 
     private func fetchCustomEndpoint(baseURL: String, trackId: Int64, formatId: Int, apiKey: String) async -> AudioStreamDescriptor? {
         let candidates = [
+            "\(baseURL)/qobuz/tracks/\(trackId)/file-url?format_id=\(formatId)",
             "\(baseURL)/download-url/\(trackId)?quality=\(formatId)",
             "\(baseURL)/api/download-music?track_id=\(trackId)&quality=\(formatId)"
         ]
