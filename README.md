@@ -19,7 +19,7 @@ Native SwiftUI iOS port of [Revera](https://github.com/caruno-git/Revera) (deriv
 ## Build file `.ipa` qua GitHub Actions
 
 1. Push code lên nhánh `main` — workflow **Build Revera iOS IPA** trên runner `macos-26` (Xcode 26 / iOS 26 SDK) tự chạy `xcodegen` và `xcodebuild`.
-2. Tải Artifact **`Revera-iOS-IPA`** hoặc tải từ **GitHub Releases** để lấy **`Revera-1.5.0-iOS-unsigned.ipa`**.
+2. Tải Artifact **`Revera-iOS-IPA`** hoặc tải từ **GitHub Releases** để lấy **`Revera-1.5.1-iOS-unsigned.ipa`**.
 3. Cài đặt lên iPhone/iPad bằng **AltStore**, **SideStore**, **Sideloadly**, hoặc **TrollStore**.
 
 ## License & Credits

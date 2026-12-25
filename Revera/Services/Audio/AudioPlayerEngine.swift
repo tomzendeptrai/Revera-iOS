@@ -192,6 +192,13 @@ public final class AudioPlayerEngine: ObservableObject {
         startCurrentTrack()
     }
 
+    public func clearUpcomingQueue() {
+        guard currentIndex + 1 < queue.count else { return }
+        queue.removeSubrange((currentIndex + 1)..<queue.count)
+        shuffleBag.removeAll()
+        shufflePlayed = [currentIndex]
+    }
+
     public func togglePlayPause() {
         if isPlaying {
             player.pause()

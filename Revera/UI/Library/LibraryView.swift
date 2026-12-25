@@ -61,8 +61,6 @@ public struct LibraryView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(theme.muted.opacity(0.6))
                         }
-                        .padding(8)
-                        .reveraGlassCard(cornerRadius: 14, interactive: true)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -114,7 +112,7 @@ public struct LibraryView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
-            .padding(.bottom, 136)
+            .padding(.bottom, 92)
         }
         .background(theme.background.ignoresSafeArea())
         .navigationTitle("Library")
@@ -122,13 +120,8 @@ public struct LibraryView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { app.showSettings = true } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.88))
-                        .frame(width: 34, height: 34)
-                        .reveraGlassCircle(interactive: true)
+                    Image(systemName: "gearshape")
                 }
-                .buttonStyle(.plain)
             }
         }
         .refreshable { await app.loadLibrary(filter: selectedFilter) }

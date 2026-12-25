@@ -114,12 +114,9 @@ public struct PlaylistDetailView: View {
                                         }
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .reveraGlassCard(cornerRadius: 14, interactive: true)
                                 }
                                 .buttonStyle(.plain)
-                                .padding(.horizontal, 18)
+                                .padding(.horizontal, 20)
                                 .padding(.top, 4)
                             }
                         }
@@ -168,7 +165,7 @@ public struct PlaylistDetailView: View {
                         .padding(.horizontal, 16)
                     }
                 }
-                .padding(.bottom, 140)
+                .padding(.bottom, 96)
             }
             .ignoresSafeArea(edges: .top)
 
@@ -327,7 +324,7 @@ public struct AlbumDetailView: View {
                         .padding(.horizontal, 16)
                     }
                 }
-                .padding(.bottom, 140)
+                .padding(.bottom, 96)
             }
             .ignoresSafeArea(edges: .top)
 
@@ -468,7 +465,7 @@ public struct ArtistDetailView: View {
                         }
                     }
                 }
-                .padding(.bottom, 140)
+                .padding(.bottom, 96)
             }
             .ignoresSafeArea(edges: .top)
 

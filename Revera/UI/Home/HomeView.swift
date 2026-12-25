@@ -43,7 +43,7 @@ public struct HomeView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 6)
-            .padding(.bottom, 136)
+            .padding(.bottom, 92)
         }
         .background(theme.background.ignoresSafeArea())
         .navigationTitle(app.homeFeed?.greeting ?? "Home")
@@ -125,7 +125,8 @@ public struct HomeView: View {
                         Spacer(minLength: 4)
                     }
                     .frame(height: 52)
-                    .reveraGlassCard(cornerRadius: 12, interactive: true)
+                    .background(theme.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
