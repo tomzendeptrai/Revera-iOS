@@ -72,6 +72,7 @@ public final class AudioPlayerEngine: ObservableObject {
     private var shuffleHistory: [Int] = []
 
     private var loadTask: Task<Void, Never>?
+    private var upgradeTask: Task<Void, Never>?
     private var canvasTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var bitrateTask: Task<Void, Never>?
@@ -353,6 +354,7 @@ public final class AudioPlayerEngine: ObservableObject {
         let track = queue[currentIndex]
 
         loadTask?.cancel()
+        upgradeTask?.cancel()
         canvasTask?.cancel()
         lyricsTask?.cancel()
         bitrateTask?.cancel()
@@ -428,20 +430,36 @@ public final class AudioPlayerEngine: ObservableObject {
 
         loadTask = Task { [weak self] in
             guard let self else { return }
-            let (candidates, attempts) = await self.resolver.resolveCandidates(track: track)
-            guard !Task.isCancelled, self.currentTrack?.uri == track.uri else { return }
-            self.lastAttempts = attempts
+            var startedPlayback = false
+            var failedKeys = Set<String>()
 
-            guard !candidates.isEmpty else {
-                self.isLoading = false
-                self.isPlaying = false
-                self.playbackError = "Không tìm thấy nguồn phát cho \"\(track.name)\"."
-                return
+            for await update in await self.resolver.resolveProgressive(track: track, highQualityWindowSeconds: 6.0) {
+                guard !Task.isCancelled, self.currentTrack?.uri == track.uri else { return }
+                self.lastAttempts = update.attempts
+
+                if !startedPlayback {
+                    if !update.candidates.isEmpty {
+                        startedPlayback = true
+                        self.pendingCandidates = update.candidates
+                        self.candidateIndex = 0
+                        await self.playCandidate(at: 0, for: track)
+                    } else if update.isFinal {
+                        self.isLoading = false
+                        self.isPlaying = false
+                        self.playbackError = "Không tìm thấy nguồn phát cho \"\(track.name)\"."
+                    }
+                } else if let best = update.candidates.first {
+                    let currentScore = self.activeStream?.qualityRankScore ?? 0
+                    let key = "\(best.providerId ?? best.providerName)|\(best.url?.absoluteString ?? best.dashManifestBase64?.prefix(32).description ?? "")"
+                    if best.qualityRankScore > currentScore && !failedKeys.contains(key) {
+                        failedKeys.insert(key)
+                        self.upgradeTask?.cancel()
+                        self.upgradeTask = Task { [weak self] in
+                            await self?.upgradeToHigherQuality(best, allCandidates: update.candidates, for: track)
+                        }
+                    }
+                }
             }
-
-            self.pendingCandidates = candidates
-            self.candidateIndex = 0
-            await self.playCandidate(at: 0, for: track)
         }
     }
 
@@ -460,8 +478,13 @@ public final class AudioPlayerEngine: ObservableObject {
         playbackError = nil
 
         do {
-            let item = try await buildPlayerItem(for: desc, trackId: track.spotifyId)
-            guard currentTrack?.uri == track.uri else { return }
+            let (item, loader) = try await preparePlayerItem(for: desc, trackId: track.spotifyId)
+            guard currentTrack?.uri == track.uri else {
+                loader?.cancelAll()
+                return
+            }
+            activeLoader?.cancelAll()
+            activeLoader = loader
 
             itemStatusObs?.invalidate()
             itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
@@ -512,7 +535,7 @@ public final class AudioPlayerEngine: ObservableObject {
             return
         }
         // If all lossless candidates failed at runtime, step down to lower-tier lossy fallback streams!
-        if !pendingCandidates.contains(where: { $0.providerId == "ytmusic" }) {
+        if !pendingCandidates.contains(where: { $0.providerId == "ytmusic" || $0.providerId == "youtube" }) {
             let (fallbacks, log) = await resolver.resolveLossyFallbacks(track: track)
             guard currentTrack?.uri == track.uri else { return }
             lastAttempts.append(log)
@@ -528,10 +551,85 @@ public final class AudioPlayerEngine: ObservableObject {
         playbackError = "Không phát được \"\(track.name)\". Chạm vào thanh chất lượng để xem chi tiết."
     }
 
-    private func buildPlayerItem(for desc: AudioStreamDescriptor, trackId: String) async throws -> AVPlayerItem {
-        activeLoader?.cancelAll()
-        activeLoader = nil
+    /// Pre-builds a higher-quality stream off the active player and hot-swaps seamlessly at the exact current timestamp.
+    private func upgradeToHigherQuality(_ desc: AudioStreamDescriptor, allCandidates: [AudioStreamDescriptor], for track: Track) async {
+        do {
+            let (item, loader) = try await preparePlayerItem(for: desc, trackId: track.spotifyId)
+            guard !Task.isCancelled,
+                  currentTrack?.uri == track.uri,
+                  desc.qualityRankScore > (activeStream?.qualityRankScore ?? 0) else {
+                loader?.cancelAll()
+                return
+            }
 
+            // Pre-verify remote HTTP asset is playable before touching the currently playing AVPlayerItem.
+            if desc.dashManifestBase64 == nil {
+                let playable = (try? await item.asset.load(.isPlayable)) ?? false
+                guard playable, !Task.isCancelled, currentTrack?.uri == track.uri else {
+                    loader?.cancelAll()
+                    return
+                }
+            }
+
+            let resumePos = currentTime
+            let shouldKeepPlaying = isPlaying
+
+            activeLoader?.cancelAll()
+            activeLoader = loader
+            pendingCandidates = allCandidates
+            candidateIndex = 0
+            activeStream = desc
+            measuredBitrateKbps = nil
+            measuredStreamBytes = nil
+            observedNetworkKbps = nil
+
+            itemStatusObs?.invalidate()
+            itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+                Task { @MainActor in
+                    guard let self, self.player.currentItem === observedItem else { return }
+                    switch observedItem.status {
+                    case .readyToPlay:
+                        self.isLoading = false
+                        self.playbackError = nil
+                        if resumePos > 0.5 {
+                            await self.player.seek(
+                                to: CMTime(seconds: resumePos, preferredTimescale: 1000),
+                                toleranceBefore: .zero,
+                                toleranceAfter: .zero
+                            )
+                        }
+                        if shouldKeepPlaying {
+                            self.player.play()
+                            self.isPlaying = true
+                        }
+                        self.clockAnchorTrackTime = resumePos
+                        self.clockAnchorWallDate = Date()
+                        self.updateNowPlayingInfo()
+                        self.scheduleLookahead()
+                    case .failed:
+                        let reason = observedItem.error?.localizedDescription ?? "Upgrade stream failed"
+                        self.lastAttempts.append(SourceAttemptLog(sourceName: desc.providerName, outcome: "upgrade-failed", elapsedMs: 0, detail: reason))
+                        await self.tryNextCandidate(for: track, resumeAt: self.currentTime)
+                    default:
+                        break
+                    }
+                }
+            }
+
+            player.replaceCurrentItem(with: item)
+            player.volume = volume
+            if shouldKeepPlaying {
+                player.play()
+                isPlaying = true
+            }
+            startBitrateMeasurement(for: desc, item: item, track: track)
+            updateNowPlayingInfo()
+        } catch {
+            lastAttempts.append(SourceAttemptLog(sourceName: desc.providerName, outcome: "upgrade-skip", elapsedMs: 0, detail: error.localizedDescription))
+        }
+    }
+
+    private func preparePlayerItem(for desc: AudioStreamDescriptor, trackId: String) async throws -> (AVPlayerItem, ChunkedStreamLoader?) {
         // 1. Tidal / Hi-Res MPEG-DASH fMP4-FLAC manifest -> remux to cached native .flac file.
         if let manifest = desc.dashManifestBase64, !manifest.isEmpty {
             let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -539,7 +637,7 @@ public final class AudioPlayerEngine: ObservableObject {
             try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
             let dest = cacheDir.appendingPathComponent("\(trackId).flac")
             let localURL = try await DashFlacRemuxer.remuxToFile(manifestRaw: manifest, headers: desc.headers, destinationURL: dest)
-            return AVPlayerItem(url: localURL)
+            return (AVPlayerItem(url: localURL), nil)
         }
 
         guard let url = desc.url else {
@@ -563,18 +661,17 @@ public final class AudioPlayerEngine: ObservableObject {
                 )
                 let asset = AVURLAsset(url: customURL)
                 asset.resourceLoader.setDelegate(loader, queue: loader.queue)
-                self.activeLoader = loader
-                return AVPlayerItem(asset: asset)
+                return (AVPlayerItem(asset: asset), loader)
             }
         }
 
-        // 3. Direct hardware AVPlayer playback for Tidal/Qobuz/Amazon FLAC and HLS streams.
+        let asset: AVURLAsset
         if desc.headers.isEmpty {
-            return AVPlayerItem(url: url)
+            asset = AVURLAsset(url: url)
         } else {
-            let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": desc.headers])
-            return AVPlayerItem(asset: asset)
+            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": desc.headers])
         }
+        return (AVPlayerItem(asset: asset), nil)
     }
 
     private func scheduleLookahead() {

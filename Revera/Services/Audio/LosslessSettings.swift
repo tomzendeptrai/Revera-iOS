@@ -9,8 +9,13 @@ public enum LosslessProviderKind: String, Codable, CaseIterable, Identifiable, S
     case qobuz
     case amazonMusic
     case youtubeMusic
+    case youtube
 
     public var id: String { rawValue }
+
+    public var isLosslessTier: Bool {
+        self == .tidal || self == .qobuz || self == .amazonMusic
+    }
 
     public var displayName: String {
         switch self {
@@ -18,6 +23,7 @@ public enum LosslessProviderKind: String, Codable, CaseIterable, Identifiable, S
         case .qobuz: return "Qobuz"
         case .amazonMusic: return "Amazon Music"
         case .youtubeMusic: return "YouTube Music (Ad-Free)"
+        case .youtube: return "YouTube (Ad-Free)"
         }
     }
 
@@ -26,7 +32,8 @@ public enum LosslessProviderKind: String, Codable, CaseIterable, Identifiable, S
         case .tidal: return "FLAC Hi-Res up to 24-bit / 192 kHz"
         case .qobuz: return "FLAC Hi-Res up to 24-bit / 192 kHz"
         case .amazonMusic: return "Ultra HD / HD FLAC"
-        case .youtubeMusic: return "Built-in Ad-Free AAC / HLS fallback"
+        case .youtubeMusic: return "YouTube Music · Full-Track HLS / AAC"
+        case .youtube: return "YouTube Video Audio · Full-Track HLS / AAC"
         }
     }
 
@@ -36,6 +43,7 @@ public enum LosslessProviderKind: String, Codable, CaseIterable, Identifiable, S
         case .qobuz: return "hifispeaker.2.fill"
         case .amazonMusic: return "opticaldisc.fill"
         case .youtubeMusic: return "play.circle.fill"
+        case .youtube: return "play.rectangle.fill"
         }
     }
 }
@@ -133,15 +141,21 @@ public final class LosslessSettings: ObservableObject {
             let missing = LosslessProviderKind.allCases.filter { !parsed.contains($0) }
             self.providerOrder = parsed + missing
         } else {
-            // Qobuz direct FLAC first (<250ms start), then Tidal Hi-Res FLAC, Amazon Music, and full-track YouTube HLS.
-            self.providerOrder = [.qobuz, .tidal, .amazonMusic, .youtubeMusic]
+            // Qobuz direct FLAC first (<250ms start), then Tidal Hi-Res FLAC, Amazon Music, YouTube Music, and YouTube.
+            self.providerOrder = [.qobuz, .tidal, .amazonMusic, .youtubeMusic, .youtube]
         }
 
         if let rawEnabled = UserDefaults.standard.stringArray(forKey: "revera.lossless.enabled") {
-            let parsed = Set(rawEnabled.compactMap(LosslessProviderKind.init(rawValue:)))
+            var parsed = Set(rawEnabled.compactMap(LosslessProviderKind.init(rawValue:)))
+            if !UserDefaults.standard.bool(forKey: "revera.lossless.v152YouTubeEnabled") {
+                parsed.insert(.youtube)
+                UserDefaults.standard.set(true, forKey: "revera.lossless.v152YouTubeEnabled")
+                UserDefaults.standard.set(parsed.map(\.rawValue), forKey: "revera.lossless.enabled")
+            }
             self.enabledProviders = parsed.isEmpty ? Set(LosslessProviderKind.allCases) : parsed
         } else {
             self.enabledProviders = Set(LosslessProviderKind.allCases)
+            UserDefaults.standard.set(true, forKey: "revera.lossless.v152YouTubeEnabled")
         }
 
         let rawQ = UserDefaults.standard.string(forKey: "revera.lossless.quality") ?? AudioQualityTier.hiRes.rawValue

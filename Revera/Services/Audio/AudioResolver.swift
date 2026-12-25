@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Native Audio Resolver: queries enabled lossless sources concurrently, ranks every candidate strictly
-// from HIGHEST audio quality (24-bit/192kHz -> 24-bit/96kHz -> 16-bit/44.1kHz FLAC) down to lower-quality
-// fallbacks (Full-Track Apple HLS -> adaptive AAC) so AVPlayer always plays the best stream first.
+// Native Progressive Audio Resolver:
+// - Launches all enabled sources concurrently (Qobuz, Tidal, Amazon Music, YouTube Music, YouTube).
+// - Phase 1 (first 6 seconds): prioritizes finding the highest-quality lossless source. Emits immediately once
+//   all lossless sources reply (typically <1s) or as soon as 6s elapses with the best available stream so playback never stalls.
+// - Phase 2 (background): keeps any slower higher-tier lossless sources running and yields an upgrade update if
+//   a strictly higher-quality stream arrives, allowing AudioPlayerEngine to seamlessly hot-swap at the current timestamp.
 
 import Foundation
+
+public struct AudioResolutionUpdate: Sendable {
+    public let candidates: [AudioStreamDescriptor]
+    public let attempts: [SourceAttemptLog]
+    public let isFinal: Bool
+}
 
 public actor AudioResolver {
     private let spotify: SpotifyClient
@@ -28,116 +37,325 @@ public actor AudioResolver {
         else { cache.removeAll() }
     }
 
-    /// Resolves all available candidates ordered strictly from highest audio quality to lowest fallback.
-    public func resolveCandidates(track: Track) async -> (candidates: [AudioStreamDescriptor], attempts: [SourceAttemptLog]) {
-        if let cached = cache[track.uri],
-           let first = cached.first,
-           first.expiresAt.map({ $0 > Date().addingTimeInterval(20) }) ?? true {
-            return (cached, [SourceAttemptLog(sourceName: first.providerName, outcome: "cached", elapsedMs: 0, detail: first.qualityLine)])
+    private func cachedCandidates(for uri: String) -> [AudioStreamDescriptor]? {
+        guard let cached = cache[uri],
+              let first = cached.first,
+              first.expiresAt.map({ $0 > Date().addingTimeInterval(20) }) ?? true else {
+            return nil
         }
+        return cached
+    }
 
-        let config = await MainActor.run { settings.snapshot() }
-        var enriched = track
-        let losslessKinds: [LosslessProviderKind] = config.order.filter {
-            $0 != .youtubeMusic && config.enabled.contains($0)
-        }
-        if enriched.isrc == nil && !losslessKinds.isEmpty && track.uri.hasPrefix("spotify:track:") {
-            enriched.isrc = await spotify.isrc(forTrackUri: track.uri)
-        }
+    private func storeCache(_ candidates: [AudioStreamDescriptor], for uri: String) {
+        guard !candidates.isEmpty else { return }
+        cache[uri] = candidates
+    }
 
-        // 1. Query ALL enabled lossless providers concurrently so we can pick the highest bit-depth/sample-rate stream!
-        struct ProviderResult: Sendable {
-            let orderIndex: Int
-            let descriptors: [AudioStreamDescriptor]
-            let log: SourceAttemptLog
-        }
+    /// Progressive resolver: prioritizes highest quality within `highQualityWindowSeconds` (default 6s),
+    /// falls back to the best ready stream after 6s, and continues searching higher-tier sources in the background.
+    public func resolveProgressive(
+        track: Track,
+        highQualityWindowSeconds: TimeInterval = 6.0
+    ) -> AsyncStream<AudioResolutionUpdate> {
+        AsyncStream { continuation in
+            let driver = Task {
+                if let cached = await self.cachedCandidates(for: track.uri), let first = cached.first {
+                    continuation.yield(AudioResolutionUpdate(
+                        candidates: cached,
+                        attempts: [SourceAttemptLog(sourceName: first.providerName, outcome: "cached", elapsedMs: 0, detail: first.qualityLine)],
+                        isFinal: true
+                    ))
+                    continuation.finish()
+                    return
+                }
 
-        var results: [ProviderResult] = []
-        if !losslessKinds.isEmpty {
-            let trackCopy = enriched
-            results = await withTaskGroup(of: ProviderResult.self) { group in
-                for (idx, kind) in losslessKinds.enumerated() {
-                    group.addTask {
-                        let t0 = Date()
-                        switch kind {
-                        case .qobuz:
-                            let (desc, outcome) = await self.qobuz.resolve(track: trackCopy, config: config)
-                            let ms = Int(Date().timeIntervalSince(t0) * 1000)
-                            return ProviderResult(
-                                orderIndex: idx,
-                                descriptors: desc.map { [$0] } ?? [],
-                                log: SourceAttemptLog(sourceName: kind.displayName, outcome: outcome, elapsedMs: ms, detail: desc?.qualityLine)
-                            )
-                        case .tidal:
-                            let (desc, outcome) = await self.tidal.resolve(track: trackCopy, config: config)
-                            let ms = Int(Date().timeIntervalSince(t0) * 1000)
-                            return ProviderResult(
-                                orderIndex: idx,
-                                descriptors: desc.map { [$0] } ?? [],
-                                log: SourceAttemptLog(sourceName: kind.displayName, outcome: outcome, elapsedMs: ms, detail: desc?.qualityLine)
-                            )
-                        case .amazonMusic:
-                            let (desc, outcome) = await self.amazon.resolve(track: trackCopy, config: config)
-                            let ms = Int(Date().timeIntervalSince(t0) * 1000)
-                            return ProviderResult(
-                                orderIndex: idx,
-                                descriptors: desc.map { [$0] } ?? [],
-                                log: SourceAttemptLog(sourceName: kind.displayName, outcome: outcome, elapsedMs: ms, detail: desc?.qualityLine)
-                            )
-                        case .youtubeMusic:
-                            return ProviderResult(
-                                orderIndex: idx,
-                                descriptors: [],
-                                log: SourceAttemptLog(sourceName: kind.displayName, outcome: "skipped", elapsedMs: 0, detail: nil)
-                            )
+                let config = await MainActor.run { self.settings.snapshot() }
+                let orderedEnabled = config.order.filter { config.enabled.contains($0) }
+                let highTierKinds = orderedEnabled.filter(\.isLosslessTier)
+                let fallbackKinds = orderedEnabled.filter { !$0.isLosslessTier }
+
+                guard !orderedEnabled.isEmpty else {
+                    continuation.yield(AudioResolutionUpdate(candidates: [], attempts: [], isFinal: true))
+                    continuation.finish()
+                    return
+                }
+
+                let orderMap = Dictionary(uniqueKeysWithValues: orderedEnabled.enumerated().map { ($1, $0) })
+                let race = ResolutionRaceState(
+                    pendingHighTier: highTierKinds.count,
+                    pendingFallback: fallbackKinds.count
+                )
+
+                var childTasks: [Task<Void, Never>] = []
+
+                // 1. Start fallback providers (YouTube Music, YouTube) immediately without waiting for ISRC.
+                for kind in fallbackKinds {
+                    let orderIdx = orderMap[kind] ?? 99
+                    let t = Task {
+                        let (descs, log) = await self.queryProvider(kind: kind, track: track, config: config)
+                        guard !Task.isCancelled else { return }
+                        let decision = await race.record(descriptors: descs, orderIndex: orderIdx, log: log, isHighTier: false)
+                        if let update = decision.emit {
+                            await self.storeCache(update.candidates, for: track.uri)
+                            continuation.yield(update)
+                        }
+                        if decision.shouldFinish {
+                            continuation.finish()
                         }
                     }
+                    childTasks.append(t)
                 }
-                var collected: [ProviderResult] = []
-                for await item in group { collected.append(item) }
-                return collected.sorted { $0.orderIndex < $1.orderIndex }
+
+                // 2. Enrich ISRC (capped at 2s so slow metadata never stalls lossless search), then launch lossless providers concurrently.
+                if !highTierKinds.isEmpty {
+                    let losslessLauncher = Task {
+                        var enriched = track
+                        if enriched.isrc == nil && track.uri.hasPrefix("spotify:track:") {
+                            enriched.isrc = await self.fetchISRCWithCap(trackUri: track.uri, timeoutSeconds: 2.0)
+                        }
+                        guard !Task.isCancelled else { return }
+                        let trackCopy = enriched
+                        await withTaskGroup(of: Void.self) { group in
+                            for kind in highTierKinds {
+                                let orderIdx = orderMap[kind] ?? 0
+                                group.addTask {
+                                    let (descs, log) = await self.queryProvider(kind: kind, track: trackCopy, config: config)
+                                    guard !Task.isCancelled else { return }
+                                    let decision = await race.record(descriptors: descs, orderIndex: orderIdx, log: log, isHighTier: true)
+                                    if let update = decision.emit {
+                                        await self.storeCache(update.candidates, for: track.uri)
+                                        continuation.yield(update)
+                                    }
+                                    if decision.shouldFinish {
+                                        continuation.finish()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    childTasks.append(losslessLauncher)
+                }
+
+                // 3. Enforce the 6-second high-quality priority window so playback falls back promptly while lossless keeps searching.
+                let windowTask = Task {
+                    let ns = UInt64(max(0.1, highQualityWindowSeconds) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: ns)
+                    guard !Task.isCancelled else { return }
+                    let decision = await race.onWindowTimeout()
+                    if let update = decision.emit {
+                        await self.storeCache(update.candidates, for: track.uri)
+                        continuation.yield(update)
+                    }
+                    if decision.shouldFinish {
+                        continuation.finish()
+                    }
+                }
+
+                let providerTasks = childTasks
+                await withTaskCancellationHandler {
+                    for t in providerTasks { await t.value }
+                    windowTask.cancel()
+                    continuation.finish()
+                } onCancel: {
+                    windowTask.cancel()
+                    for t in providerTasks { t.cancel() }
+                }
+            }
+
+            continuation.onTermination = { _ in
+                driver.cancel()
             }
         }
+    }
 
-        var attempts: [SourceAttemptLog] = results.map(\.log)
-        // Rank lossless candidates strictly from highest qualityRankScore to lowest; tie-break by user's providerOrder!
-        var rankedCandidates: [(score: Int, order: Int, desc: AudioStreamDescriptor)] = []
-        for res in results {
-            for d in res.descriptors {
-                rankedCandidates.append((d.qualityRankScore, res.orderIndex, d))
-            }
+    /// Convenience single-shot resolution (used for next-track lookahead pre-caching).
+    public func resolveCandidates(track: Track) async -> (candidates: [AudioStreamDescriptor], attempts: [SourceAttemptLog]) {
+        var latest = AudioResolutionUpdate(candidates: [], attempts: [], isFinal: true)
+        for await update in resolveProgressive(track: track, highQualityWindowSeconds: 6.0) {
+            latest = update
         }
-        rankedCandidates.sort {
-            if $0.score != $1.score { return $0.score > $1.score }
-            return $0.order < $1.order
-        }
-
-        var candidates = rankedCandidates.map(\.desc)
-
-        // 2. Query lower-tier YouTube Music fallback immediately only when no lossless candidate matched
-        // (keeps lossless startup sub-400ms; AudioPlayerEngine calls resolveLossyFallbacks if lossless streams fail).
-        if candidates.isEmpty && config.enabled.contains(.youtubeMusic) {
-            let (ytStreams, log) = await resolveLossyFallbacks(track: enriched)
-            attempts.append(log)
-            candidates.append(contentsOf: ytStreams)
-        }
-
-        if !candidates.isEmpty {
-            cache[track.uri] = candidates
-        }
-        return (candidates, attempts)
+        return (latest.candidates, latest.attempts)
     }
 
     public func resolveLossyFallbacks(track: Track) async -> ([AudioStreamDescriptor], SourceAttemptLog) {
         let config = await MainActor.run { settings.snapshot() }
-        guard config.enabled.contains(.youtubeMusic) else {
-            return ([], SourceAttemptLog(sourceName: LosslessProviderKind.youtubeMusic.displayName, outcome: "disabled", elapsedMs: 0, detail: nil))
+        let kinds = config.order.filter { !$0.isLosslessTier && config.enabled.contains($0) }
+        guard !kinds.isEmpty else {
+            return ([], SourceAttemptLog(sourceName: "YouTube", outcome: "disabled", elapsedMs: 0, detail: nil))
         }
         let t0 = Date()
-        let (ytStreams, outcome) = await youtubeMusic.resolveCandidates(track: track)
+        var all: [AudioStreamDescriptor] = []
+        var details: [String] = []
+        for kind in kinds {
+            let (streams, log) = await queryProvider(kind: kind, track: track, config: config)
+            all.append(contentsOf: streams)
+            details.append("\(log.sourceName): \(log.outcome)")
+        }
+        let sorted = all.sorted { $0.qualityRankScore > $1.qualityRankScore }
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
-        let sorted = ytStreams.sorted { $0.qualityRankScore > $1.qualityRankScore }
-        let log = SourceAttemptLog(sourceName: LosslessProviderKind.youtubeMusic.displayName, outcome: outcome, elapsedMs: ms, detail: sorted.first?.qualityLine)
-        return (sorted, log)
+        return (sorted, SourceAttemptLog(
+            sourceName: "YouTube Fallback",
+            outcome: sorted.isEmpty ? "not-found" : "found",
+            elapsedMs: ms,
+            detail: sorted.first?.qualityLine ?? details.joined(separator: ", ")
+        ))
+    }
+
+    // MARK: - Provider Dispatch
+
+    private func queryProvider(
+        kind: LosslessProviderKind,
+        track: Track,
+        config: LosslessConfigSnapshot
+    ) async -> ([AudioStreamDescriptor], SourceAttemptLog) {
+        let t0 = Date()
+        switch kind {
+        case .qobuz:
+            let (desc, outcome) = await qobuz.resolve(track: track, config: config)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            return (desc.map { [$0] } ?? [], SourceAttemptLog(sourceName: kind.displayName, outcome: outcome, elapsedMs: ms, detail: desc?.qualityLine))
+        case .tidal:
+            let (desc, outcome) = await tidal.resolve(track: track, config: config)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            return (desc.map { [$0] } ?? [], SourceAttemptLog(sourceName: kind.displayName, outcome: outcome, elapsedMs: ms, detail: desc?.qualityLine))
+        case .amazonMusic:
+            let (desc, outcome) = await amazon.resolve(track: track, config: config)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            return (desc.map { [$0] } ?? [], SourceAttemptLog(sourceName: kind.displayName, outcome: outcome, elapsedMs: ms, detail: desc?.qualityLine))
+        case .youtubeMusic:
+            let (streams, outcome) = await youtubeMusic.resolveCandidates(track: track)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            return (streams, SourceAttemptLog(sourceName: kind.displayName, outcome: outcome, elapsedMs: ms, detail: streams.first?.qualityLine))
+        case .youtube:
+            let (streams, outcome) = await youtubeMusic.resolveYouTubeVideoCandidates(track: track)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            return (streams, SourceAttemptLog(sourceName: kind.displayName, outcome: outcome, elapsedMs: ms, detail: streams.first?.qualityLine))
+        }
+    }
+
+    private func fetchISRCWithCap(trackUri: String, timeoutSeconds: TimeInterval) async -> String? {
+        await withTaskGroup(of: String?.self) { group in
+            group.addTask { await self.spotify.isrc(forTrackUri: trackUri) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+}
+
+// MARK: - Progressive Race Coordinator
+
+private actor ResolutionRaceState {
+    private var pendingHighTier: Int
+    private var pendingFallback: Int
+    private var windowExpired: Bool = false
+    private var emittedInitial: Bool = false
+    private var bestEmittedScore: Int = -1
+    private var ranked: [(score: Int, order: Int, desc: AudioStreamDescriptor)] = []
+    private var attempts: [SourceAttemptLog] = []
+    private var didFinish: Bool = false
+
+    init(pendingHighTier: Int, pendingFallback: Int) {
+        self.pendingHighTier = pendingHighTier
+        self.pendingFallback = pendingFallback
+    }
+
+    func record(
+        descriptors: [AudioStreamDescriptor],
+        orderIndex: Int,
+        log: SourceAttemptLog,
+        isHighTier: Bool
+    ) -> (emit: AudioResolutionUpdate?, shouldFinish: Bool) {
+        guard !didFinish else { return (nil, false) }
+
+        if isHighTier {
+            pendingHighTier = max(0, pendingHighTier - 1)
+        } else {
+            pendingFallback = max(0, pendingFallback - 1)
+        }
+
+        attempts.append(log)
+        for d in descriptors {
+            ranked.append((d.qualityRankScore, orderIndex, d))
+        }
+        ranked.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.order < $1.order
+        }
+
+        let allDone = (pendingHighTier == 0 && pendingFallback == 0)
+
+        if !emittedInitial {
+            let losslessReady = pendingHighTier == 0 && ranked.contains(where: { $0.desc.isLossless })
+            let fallbackReadyAfterLosslessMiss = pendingHighTier == 0 && !ranked.isEmpty && (pendingFallback == 0 || (ranked.first?.score ?? 0) >= 2_200)
+            let lateArrivalAfterWindow = windowExpired && !ranked.isEmpty
+
+            if losslessReady || fallbackReadyAfterLosslessMiss || lateArrivalAfterWindow || allDone {
+                emittedInitial = true
+                bestEmittedScore = ranked.first?.score ?? -1
+                if allDone { didFinish = true }
+                return (
+                    AudioResolutionUpdate(
+                        candidates: ranked.map(\.desc),
+                        attempts: attempts,
+                        isFinal: allDone
+                    ),
+                    allDone
+                )
+            }
+            return (nil, false)
+        }
+
+        // Background upgrade phase: emit whenever a strictly higher-quality stream arrives!
+        if let top = ranked.first, top.score > bestEmittedScore {
+            bestEmittedScore = top.score
+            if allDone { didFinish = true }
+            return (
+                AudioResolutionUpdate(
+                    candidates: ranked.map(\.desc),
+                    attempts: attempts,
+                    isFinal: allDone
+                ),
+                allDone
+            )
+        }
+
+        if allDone {
+            didFinish = true
+            return (
+                AudioResolutionUpdate(
+                    candidates: ranked.map(\.desc),
+                    attempts: attempts,
+                    isFinal: true
+                ),
+                true
+            )
+        }
+        return (nil, false)
+    }
+
+    func onWindowTimeout() -> (emit: AudioResolutionUpdate?, shouldFinish: Bool) {
+        guard !didFinish else { return (nil, false) }
+        windowExpired = true
+        let allDone = (pendingHighTier == 0 && pendingFallback == 0)
+
+        if !emittedInitial && (!ranked.isEmpty || allDone) {
+            emittedInitial = true
+            bestEmittedScore = ranked.first?.score ?? -1
+            if allDone { didFinish = true }
+            return (
+                AudioResolutionUpdate(
+                    candidates: ranked.map(\.desc),
+                    attempts: attempts,
+                    isFinal: allDone
+                ),
+                allDone
+            )
+        }
+        return (nil, false)
     }
 }

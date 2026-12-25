@@ -47,7 +47,7 @@ public struct SettingsView: View {
                         .environmentObject(lossless)
                 } label: {
                     HStack {
-                        Label("Tidal · Qobuz · Amazon · Ad-Free", systemImage: "hifispeaker.2.fill")
+                        Label("Tidal · Qobuz · Amazon · YouTube", systemImage: "hifispeaker.2.fill")
                         Spacer()
                         Text(lossless.qualityTier == .hiRes ? "Hi-Res" : (lossless.qualityTier == .lossless ? "FLAC" : "AAC"))
                             .font(.caption)
@@ -95,7 +95,7 @@ public struct SettingsView: View {
             .listRowBackground(Color.white.opacity(0.06))
 
             Section("About & License") {
-                LabeledContent("Version", value: "1.5.1 (Native iOS)")
+                LabeledContent("Version", value: "1.5.2 (Native iOS)")
                 VStack(alignment: .leading, spacing: 6) {
                     Text("GPL-3.0 Open Source")
                         .font(.caption.weight(.semibold))

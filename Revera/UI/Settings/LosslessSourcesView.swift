@@ -50,7 +50,7 @@ public struct LosslessSourcesView: View {
             } header: {
                 Text("Source Priority (Drag to Reorder)")
             } footer: {
-                Text("Revera asks enabled sources in order from top to bottom. YouTube Music (Ad-Free) plays automatically as zero-config fallback when a lossless source is not configured or misses a track.")
+                Text("Revera prioritizes the highest-quality lossless source during the first 6 seconds. If no lossless source replies in time, playback starts immediately on YouTube Music / YouTube while continuing to search and seamlessly upgrade to lossless in the background.")
             }
             .listRowBackground(Color.white.opacity(0.06))
 
@@ -204,6 +204,8 @@ public struct LosslessSourcesView: View {
             return "Optional · Set Mornye-compatible server below"
         case .youtubeMusic:
             return "Ready · Full-Track Apple HLS (No 1-min cutoff)"
+        case .youtube:
+            return "Ready · YouTube Video Audio (Full-Track HLS)"
         }
     }
 

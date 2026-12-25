@@ -21,23 +21,38 @@ public actor YouTubeMusicProvider {
         guard !query.isEmpty else { return ([], "empty-query") }
 
         let targetSec = Int(track.durationMs / 1000)
-        guard let videoId = await findVideoId(query: query, targetDurationSec: targetSec) else {
+        guard let videoId = await findYTMusicVideoId(query: query, targetDurationSec: targetSec) else {
             return ([], "not-found")
         }
+        return await extractStreams(videoId: videoId, providerId: "ytmusic", providerName: "YouTube Music")
+    }
 
-        let streams = await fetchVisionOSStreams(videoId: videoId)
+    public func resolveYouTubeVideoCandidates(track: Track) async -> ([AudioStreamDescriptor], String) {
+        let cleanTitle = LyricsParsers.cleanTitle(track.name)
+        let query = "\(cleanTitle) \(track.primaryArtist)".trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return ([], "empty-query") }
+
+        let targetSec = Int(track.durationMs / 1000)
+        guard let videoId = await findYouTubeWebVideoId(query: query, targetDurationSec: targetSec) else {
+            return ([], "not-found")
+        }
+        return await extractStreams(videoId: videoId, providerId: "youtube", providerName: "YouTube")
+    }
+
+    private func extractStreams(videoId: String, providerId: String, providerName: String) async -> ([AudioStreamDescriptor], String) {
+        let streams = await fetchVisionOSStreams(videoId: videoId, providerId: providerId, providerName: providerName)
         if !streams.isEmpty {
             return (streams, "found")
         }
 
-        let fallback = await fetchIOSClientStreams(videoId: videoId)
+        let fallback = await fetchIOSClientStreams(videoId: videoId, providerId: providerId, providerName: providerName)
         if fallback.isEmpty { return ([], "no-playable-format") }
         return (fallback, "found")
     }
 
     // MARK: - Search
 
-    private func findVideoId(query: String, targetDurationSec: Int) async -> String? {
+    private func findYTMusicVideoId(query: String, targetDurationSec: Int) async -> String? {
         for params in ["EgWKAQIIAWoMEAMQBBAJEAoQBRAV", nil] as [String?] {
             var body: [String: Any] = [
                 "context": [
@@ -56,7 +71,7 @@ public actor YouTubeMusicProvider {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.httpBody = payload
-            req.timeoutInterval = 10
+            req.timeoutInterval = 6
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
             req.setValue("https://music.youtube.com/", forHTTPHeaderField: "Referer")
@@ -73,24 +88,28 @@ public actor YouTubeMusicProvider {
                 }
             }
         }
+        return nil
+    }
 
-        let webBody: [String: Any] = [
-            "context": [
-                "client": [
-                    "clientName": "WEB",
-                    "clientVersion": "2.20251103.00.00",
-                    "hl": "en",
-                    "gl": "US"
-                ]
-            ],
-            "query": "\(query) official audio"
-        ]
-        if let url = URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"),
-           let payload = try? JSONSerialization.data(withJSONObject: webBody) {
+    private func findYouTubeWebVideoId(query: String, targetDurationSec: Int) async -> String? {
+        for searchQuery in ["\(query) official audio", query] {
+            let webBody: [String: Any] = [
+                "context": [
+                    "client": [
+                        "clientName": "WEB",
+                        "clientVersion": "2.20251103.00.00",
+                        "hl": "en",
+                        "gl": "US"
+                    ]
+                ],
+                "query": searchQuery
+            ]
+            guard let url = URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"),
+                  let payload = try? JSONSerialization.data(withJSONObject: webBody) else { continue }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.httpBody = payload
-            req.timeoutInterval = 10
+            req.timeoutInterval = 6
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue(Self.visionUserAgent, forHTTPHeaderField: "User-Agent")
             if let (data, resp) = try? await session.data(for: req),
@@ -153,7 +172,7 @@ public actor YouTubeMusicProvider {
         return vd
     }
 
-    private func fetchVisionOSStreams(videoId: String) async -> [AudioStreamDescriptor] {
+    private func fetchVisionOSStreams(videoId: String, providerId: String, providerName: String) async -> [AudioStreamDescriptor] {
         guard let vd = await obtainVisitorData() else { return [] }
         let tNonce = Self.randomNonce(12)
         let cpn = Self.randomNonce(16)
@@ -171,7 +190,7 @@ public actor YouTubeMusicProvider {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.httpBody = payload
-        req.timeoutInterval = 10
+        req.timeoutInterval = 6
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(Self.visionUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("2", forHTTPHeaderField: "X-Goog-Api-Format-Version")
@@ -197,8 +216,8 @@ public actor YouTubeMusicProvider {
                     bitDepth: nil,
                     sampleRate: 44_100,
                     sourceText: "AAC · Full Track HLS",
-                    providerId: "ytmusic",
-                    providerName: "YouTube Music",
+                    providerId: providerId,
+                    providerName: providerName,
                     expiresAt: exp
                 ))
             }
@@ -211,8 +230,8 @@ public actor YouTubeMusicProvider {
                 bitDepth: nil,
                 sampleRate: 44_100,
                 sourceText: "HLS · Ad-Free",
-                providerId: "ytmusic",
-                providerName: "YouTube Music",
+                providerId: providerId,
+                providerName: providerName,
                 expiresAt: exp
             ))
         }
@@ -236,8 +255,8 @@ public actor YouTubeMusicProvider {
                 bitDepth: nil,
                 sampleRate: sr,
                 sourceText: "AAC · \(kbps) kbps",
-                providerId: "ytmusic",
-                providerName: "YouTube Music",
+                providerId: providerId,
+                providerName: providerName,
                 expiresAt: exp
             ))
         }
@@ -274,7 +293,7 @@ public actor YouTubeMusicProvider {
         return nil
     }
 
-    private func fetchIOSClientStreams(videoId: String) async -> [AudioStreamDescriptor] {
+    private func fetchIOSClientStreams(videoId: String, providerId: String, providerName: String) async -> [AudioStreamDescriptor] {
         let ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
         let body: [String: Any] = [
             "context": [
@@ -298,7 +317,7 @@ public actor YouTubeMusicProvider {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.httpBody = payload
-        req.timeoutInterval = 10
+        req.timeoutInterval = 6
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
 
@@ -315,7 +334,7 @@ public actor YouTubeMusicProvider {
             out.append(AudioStreamDescriptor(
                 url: hlsURL, dashManifestBase64: nil, headers: [:],
                 mimeType: "application/x-mpegURL", codec: "aac", bitDepth: nil, sampleRate: 44_100,
-                sourceText: "HLS · Ad-Free", providerId: "ytmusic", providerName: "YouTube Music", expiresAt: exp
+                sourceText: "HLS · Ad-Free", providerId: providerId, providerName: providerName, expiresAt: exp
             ))
         }
 
@@ -331,7 +350,7 @@ public actor YouTubeMusicProvider {
             out.append(AudioStreamDescriptor(
                 url: streamURL, dashManifestBase64: nil, headers: [:],
                 mimeType: "audio/mp4", codec: "aac", bitDepth: nil, sampleRate: sr,
-                sourceText: "AAC · \(kbps) kbps", providerId: "ytmusic", providerName: "YouTube Music", expiresAt: exp
+                sourceText: "AAC · \(kbps) kbps", providerId: providerId, providerName: providerName, expiresAt: exp
             ))
         }
         return out
