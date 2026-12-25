@@ -3,8 +3,8 @@
 import Foundation
 import SwiftUI
 
-public enum AppTab: String, CaseIterable {
-    case home, search, library
+public enum AppTab: String, CaseIterable, Hashable {
+    case home, library, search
 }
 
 public enum DetailDestination: Hashable {
@@ -19,8 +19,8 @@ public final class AppState: ObservableObject {
     public let theme: ThemeManager
     public let auth: SpotifyAuthManager
     public let spotify: SpotifyClient
-    public let extensions: ExtensionManager
-    public let resolver: AdFreeAudioResolver
+    public let losslessSettings: LosslessSettings
+    public let resolver: AudioResolver
     public let animatedCovers: AnimatedCoverService
     public let player: AudioPlayerEngine
     public let lyricsService: LyricsService
@@ -28,7 +28,6 @@ public final class AppState: ObservableObject {
     @Published public var selectedTab: AppTab = .home
     @Published public var showFullPlayer: Bool = false
     @Published public var showSettings: Bool = false
-    @Published public var showExtensions: Bool = false
     @Published public var showLogin: Bool = false
 
     @Published public var profile: UserProfile?
@@ -38,21 +37,22 @@ public final class AppState: ObservableObject {
     @Published public var isLoadingHome: Bool = false
     @Published public var isLoadingLibrary: Bool = false
     @Published public var homeError: String?
+    @Published public var libraryError: String?
 
     public init() {
         let theme = ThemeManager()
         let auth = SpotifyAuthManager()
         let spotify = SpotifyClient(auth: auth)
-        let extensions = ExtensionManager()
-        let resolver = AdFreeAudioResolver(spotify: spotify, extensions: extensions)
+        let losslessSettings = LosslessSettings()
+        let resolver = AudioResolver(spotify: spotify, settings: losslessSettings)
         let animatedCovers = AnimatedCoverService(spotify: spotify)
         let player = AudioPlayerEngine(resolver: resolver, animatedCoverService: animatedCovers, spotify: spotify, theme: theme)
-        let lyricsService = LyricsService(spotify: spotify, extensions: extensions)
+        let lyricsService = LyricsService(spotify: spotify)
 
         self.theme = theme
         self.auth = auth
         self.spotify = spotify
-        self.extensions = extensions
+        self.losslessSettings = losslessSettings
         self.resolver = resolver
         self.animatedCovers = animatedCovers
         self.player = player
@@ -92,8 +92,11 @@ public final class AppState: ObservableObject {
 
     public func loadLibrary(filter: String? = nil) async {
         isLoadingLibrary = true
-        if let items = try? await spotify.libraryItems(filter: filter) {
-            libraryItems = items
+        libraryError = nil
+        do {
+            libraryItems = try await spotify.libraryItems(filter: filter)
+        } catch {
+            libraryError = error.localizedDescription
         }
         isLoadingLibrary = false
     }

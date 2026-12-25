@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Native iOS AVPlayer playback engine with background audio, Lock Screen / Control Center integration, lossless FLAC/DASH/Blowfish playback, and queue management.
+// Native iOS AVPlayer playback engine: direct hardware FLAC/M4A/HLS playback, DASH-FLAC remuxing,
+// AVPlayerItem status KVO, automatic multi-candidate failover, background audio, and Lock Screen controls.
 
 import Foundation
 import AVFoundation
 import MediaPlayer
 import UIKit
+import UniformTypeIdentifiers
 
 public enum RepeatMode: Int, CaseIterable {
     case off = 0
@@ -33,7 +35,7 @@ public final class AudioPlayerEngine: ObservableObject {
     @Published public private(set) var animatedCover: CanvasMedia?
     @Published public var isCurrentTrackLiked: Bool = false
 
-    private let resolver: AdFreeAudioResolver
+    private let resolver: AudioResolver
     private let animatedCoverService: AnimatedCoverService
     private let spotify: SpotifyClient
     private let theme: ThemeManager
@@ -41,13 +43,21 @@ public final class AudioPlayerEngine: ObservableObject {
     private let player = AVPlayer()
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
+    private var itemStatusObs: NSKeyValueObservation?
+    private var timeControlObs: NSKeyValueObservation?
+
+    private var pendingCandidates: [AudioStreamDescriptor] = []
+    private var candidateIndex: Int = 0
+    private var activeLoader: ChunkedStreamLoader?
+
     private var loadTask: Task<Void, Never>?
     private var canvasTask: Task<Void, Never>?
     private var lookaheadTask: Task<Void, Never>?
     private var currentArtworkImage: UIImage?
 
     public init(
-        resolver: AdFreeAudioResolver,
+        resolver: AudioResolver,
         animatedCoverService: AnimatedCoverService,
         spotify: SpotifyClient,
         theme: ThemeManager
@@ -56,6 +66,7 @@ public final class AudioPlayerEngine: ObservableObject {
         self.animatedCoverService = animatedCoverService
         self.spotify = spotify
         self.theme = theme
+        self.player.automaticallyWaitsToMinimizeStalling = true
 
         configureAudioSession()
         configureRemoteCommands()
@@ -65,6 +76,10 @@ public final class AudioPlayerEngine: ObservableObject {
     deinit {
         if let obs = timeObserver { player.removeTimeObserver(obs) }
         if let end = endObserver { NotificationCenter.default.removeObserver(end) }
+        if let fail = failObserver { NotificationCenter.default.removeObserver(fail) }
+        itemStatusObs?.invalidate()
+        timeControlObs?.invalidate()
+        activeLoader?.cancelAll()
     }
 
     // MARK: - Playback Controls
@@ -82,12 +97,8 @@ public final class AudioPlayerEngine: ObservableObject {
     }
 
     public func playNext(_ track: Track) {
-        if queue.isEmpty {
-            play(track: track)
-        } else {
-            let insertIdx = min(currentIndex + 1, queue.count)
-            queue.insert(track, at: insertIdx)
-        }
+        if queue.isEmpty { play(track: track) }
+        else { queue.insert(track, at: min(currentIndex + 1, queue.count)) }
     }
 
     public func addToQueue(_ track: Track) {
@@ -106,14 +117,23 @@ public final class AudioPlayerEngine: ObservableObject {
             player.pause()
             isPlaying = false
         } else {
-            if player.currentItem == nil, currentTrack != nil {
+            if player.currentItem == nil || playbackError != nil, currentTrack != nil {
                 startCurrentTrack()
                 return
             }
+            try? AVAudioSession.sharedInstance().setActive(true)
             player.play()
             isPlaying = true
         }
         updateNowPlayingInfo()
+    }
+
+    public func retryCurrentTrack() {
+        guard let track = currentTrack else { return }
+        Task {
+            await resolver.clearCache(for: track.uri)
+            startCurrentTrack()
+        }
     }
 
     public func seek(to seconds: TimeInterval) {
@@ -182,7 +202,7 @@ public final class AudioPlayerEngine: ObservableObject {
         }
     }
 
-    // MARK: - Resolution & Playback Start
+    // MARK: - Resolution & Multi-Candidate Playback Start
 
     private func startCurrentTrack() {
         guard queue.indices.contains(currentIndex) else { return }
@@ -191,30 +211,37 @@ public final class AudioPlayerEngine: ObservableObject {
         loadTask?.cancel()
         canvasTask?.cancel()
         lookaheadTask?.cancel()
+        itemStatusObs?.invalidate()
+        itemStatusObs = nil
+        activeLoader?.cancelAll()
+        activeLoader = nil
 
         currentTrack = track
         currentTime = 0
         duration = max(track.durationSeconds, 1)
         isLoading = true
+        isPlaying = false
         playbackError = nil
         activeStream = nil
         animatedCover = nil
         currentArtworkImage = nil
+        pendingCandidates = []
+        candidateIndex = 0
         player.pause()
+        player.replaceCurrentItem(with: nil)
         updateNowPlayingInfo()
 
-        // Fetch artwork, liked state, and animated cover in parallel without blocking audio start.
+        // Artwork + liked status in background.
         Task { [weak self] in
             guard let self else { return }
             let liked = await self.spotify.isTrackLiked(uri: track.uri)
             if self.currentTrack?.uri == track.uri { self.isCurrentTrackLiked = liked }
             if let coverURL = track.coverURL,
                let (data, _) = try? await URLSession.shared.data(from: coverURL),
-               let img = UIImage(data: data) {
-                if self.currentTrack?.uri == track.uri {
-                    self.currentArtworkImage = img
-                    self.updateNowPlayingInfo()
-                }
+               let img = UIImage(data: data),
+               self.currentTrack?.uri == track.uri {
+                self.currentArtworkImage = img
+                self.updateNowPlayingInfo()
             }
         }
 
@@ -230,77 +257,145 @@ public final class AudioPlayerEngine: ObservableObject {
 
         loadTask = Task { [weak self] in
             guard let self else { return }
-            let (desc, attempts) = await self.resolver.resolve(track: track, ahead: false)
+            let (candidates, attempts) = await self.resolver.resolveCandidates(track: track)
             guard !Task.isCancelled, self.currentTrack?.uri == track.uri else { return }
             self.lastAttempts = attempts
 
-            guard let desc else {
+            guard !candidates.isEmpty else {
                 self.isLoading = false
                 self.isPlaying = false
-                self.playbackError = "No audio source found for \"\(track.name)\""
+                self.playbackError = "Không tìm thấy nguồn phát cho \"\(track.name)\"."
                 return
             }
 
-            do {
-                let playableURL = try await self.preparePlayableURL(for: desc, trackId: track.spotifyId)
-                guard !Task.isCancelled, self.currentTrack?.uri == track.uri else { return }
-
-                let item = AVPlayerItem(url: playableURL)
-                self.activeStream = desc
-                self.player.replaceCurrentItem(with: item)
-                self.player.volume = self.volume
-                self.player.play()
-                self.isPlaying = true
-                self.isLoading = false
-                self.updateNowPlayingInfo()
-                self.scheduleLookahead()
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.isLoading = false
-                self.isPlaying = false
-                self.playbackError = error.localizedDescription
-            }
+            self.pendingCandidates = candidates
+            self.candidateIndex = 0
+            await self.playCandidate(at: 0, for: track)
         }
     }
 
-    private func preparePlayableURL(for desc: AudioStreamDescriptor, trackId: String) async throws -> URL {
-        // Case 1: DASH-FLAC manifest (base64 MPD of fMP4 FLAC) -> remux into cached native .flac file.
+    private func playCandidate(at index: Int, for track: Track, resumeAt: TimeInterval = 0) async {
+        guard currentTrack?.uri == track.uri else { return }
+        guard pendingCandidates.indices.contains(index) else {
+            isLoading = false
+            isPlaying = false
+            playbackError = "Không thể phát bài \"\(track.name)\". Nhấn thử lại."
+            return
+        }
+
+        let desc = pendingCandidates[index]
+        candidateIndex = index
+        isLoading = true
+        playbackError = nil
+
+        do {
+            let item = try await buildPlayerItem(for: desc, trackId: track.spotifyId)
+            guard currentTrack?.uri == track.uri else { return }
+
+            itemStatusObs?.invalidate()
+            itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+                Task { @MainActor in
+                    guard let self, self.player.currentItem === observedItem else { return }
+                    switch observedItem.status {
+                    case .readyToPlay:
+                        self.isLoading = false
+                        self.playbackError = nil
+                        if resumeAt > 2 {
+                            await self.player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 1000))
+                        }
+                        self.updateNowPlayingInfo()
+                        self.scheduleLookahead()
+                    case .failed:
+                        let reason = observedItem.error?.localizedDescription ?? "Stream failed"
+                        self.lastAttempts.append(SourceAttemptLog(sourceName: desc.providerName, outcome: "avplayer-failed", elapsedMs: 0, detail: reason))
+                        await self.tryNextCandidate(for: track, resumeAt: resumeAt)
+                    default:
+                        break
+                    }
+                }
+            }
+
+            try? AVAudioSession.sharedInstance().setActive(true)
+            activeStream = desc
+            player.replaceCurrentItem(with: item)
+            player.volume = volume
+            player.play()
+            isPlaying = true
+            updateNowPlayingInfo()
+        } catch {
+            lastAttempts.append(SourceAttemptLog(sourceName: desc.providerName, outcome: "prepare-error", elapsedMs: 0, detail: error.localizedDescription))
+            await tryNextCandidate(for: track, resumeAt: resumeAt)
+        }
+    }
+
+    private func tryNextCandidate(for track: Track, resumeAt: TimeInterval = 0) async {
+        let nextIdx = candidateIndex + 1
+        if pendingCandidates.indices.contains(nextIdx) {
+            await playCandidate(at: nextIdx, for: track, resumeAt: resumeAt)
+        } else {
+            isLoading = false
+            isPlaying = false
+            playbackError = "Không phát được \"\(track.name)\". Chạm vào thanh chất lượng để xem chi tiết."
+        }
+    }
+
+    private func buildPlayerItem(for desc: AudioStreamDescriptor, trackId: String) async throws -> AVPlayerItem {
+        activeLoader?.cancelAll()
+        activeLoader = nil
+
+        // 1. Tidal / Hi-Res MPEG-DASH fMP4-FLAC manifest -> remux to cached native .flac file.
         if let manifest = desc.dashManifestBase64, !manifest.isEmpty {
             let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
                 .appendingPathComponent("ReveraDashFlac", isDirectory: true)
             try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
             let dest = cacheDir.appendingPathComponent("\(trackId).flac")
-            return try await DashFlacRemuxer.remuxToFile(manifestRaw: manifest, headers: desc.headers, destinationURL: dest)
+            let localURL = try await DashFlacRemuxer.remuxToFile(manifestRaw: manifest, headers: desc.headers, destinationURL: dest)
+            return AVPlayerItem(url: localURL)
         }
 
         guard let url = desc.url else {
             throw NSError(domain: "ReveraAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing audio URL"])
         }
 
-        // Case 2: Stream requires custom headers or Blowfish-CBC patterned decryption -> route via local loopback HTTP proxy.
-        if !desc.headers.isEmpty || desc.transform != nil {
-            if let proxied = LocalMediaProxy.shared.register(
-                upstreamURL: url,
-                headers: desc.headers,
-                mimeType: desc.mimeType,
-                codec: desc.codec,
-                transform: desc.transform
-            ) {
-                return proxied
+        // 2. YouTube googlevideo.com rejects AVPlayer's open-ended `Range: bytes=0-` with HTTP 403.
+        // Serve bounded 128 KB Range chunks natively in-process via AVAssetResourceLoaderDelegate.
+        // shortcut: anonymous YouTube mobile streams are server-capped near ~1 MiB; connect Tidal/Qobuz/Amazon Lossless for full-track FLAC.
+        let isHLS = desc.mimeType?.lowercased().contains("mpegurl") == true || url.pathExtension.lowercased() == "m3u8"
+        if !isHLS, let host = url.host?.lowercased(), host.contains("googlevideo.com"),
+           var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            let knownLength = comps.queryItems?.first(where: { $0.name == "clen" })?.value.flatMap(Int64.init) ?? 0
+            comps.scheme = "revera-stream"
+            if let customURL = comps.url {
+                let loader = ChunkedStreamLoader(
+                    realURL: url,
+                    mimeType: desc.mimeType ?? "audio/mp4",
+                    knownLength: knownLength,
+                    headers: desc.headers
+                )
+                let asset = AVURLAsset(url: customURL)
+                asset.resourceLoader.setDelegate(loader, queue: loader.queue)
+                self.activeLoader = loader
+                return AVPlayerItem(asset: asset)
             }
         }
 
-        // Case 3: Plain direct URL (HLS / M4A / FLAC).
-        return url
+        // 3. Direct hardware AVPlayer playback for Tidal/Qobuz/Amazon FLAC and HLS streams.
+        if desc.headers.isEmpty {
+            return AVPlayerItem(url: url)
+        } else {
+            let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": desc.headers])
+            return AVPlayerItem(asset: asset)
+        }
     }
 
     private func scheduleLookahead() {
         guard currentIndex + 1 < queue.count else { return }
         let nextTrack = queue[currentIndex + 1]
+        lookaheadTask?.cancel()
         lookaheadTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard !Task.isCancelled, let self else { return }
-            _ = await self.resolver.resolve(track: nextTrack, ahead: true)
+            _ = await self.resolver.resolveCandidates(track: nextTrack)
         }
     }
 
@@ -308,12 +403,14 @@ public final class AudioPlayerEngine: ObservableObject {
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
+        // Note: .allowAirPlay/.allowBluetoothA2DP are invalid with .playback (throw OSStatus -50);
+        // .playback routes to AirPlay and Bluetooth A2DP automatically.
+        try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
     }
 
     private func attachObservers() {
-        let interval = CMTime(seconds: 0.2, preferredTimescale: 1000)
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 1000)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor in
                 guard let self else { return }
@@ -324,6 +421,25 @@ public final class AudioPlayerEngine: ObservableObject {
                 }
             }
         }
+
+        timeControlObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                switch p.timeControlStatus {
+                case .playing:
+                    self.isPlaying = true
+                    self.isLoading = false
+                case .waitingToPlayAtSpecifiedRate:
+                    if self.player.currentItem != nil { self.isLoading = true }
+                case .paused:
+                    self.isPlaying = false
+                @unknown default:
+                    break
+                }
+                self.updateNowPlayingInfo()
+            }
+        }
+
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: nil,
@@ -332,6 +448,20 @@ public final class AudioPlayerEngine: ObservableObject {
             Task { @MainActor in
                 guard let self, let item = notif.object as? AVPlayerItem, item === self.player.currentItem else { return }
                 self.next()
+            }
+        }
+
+        failObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: nil,
+            queue: .main
+        ) { [weak self] notif in
+            Task { @MainActor in
+                guard let self,
+                      let item = notif.object as? AVPlayerItem,
+                      item === self.player.currentItem,
+                      let track = self.currentTrack else { return }
+                await self.tryNextCandidate(for: track, resumeAt: self.currentTime)
             }
         }
     }
@@ -388,5 +518,141 @@ public final class AudioPlayerEngine: ObservableObject {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
+
+// MARK: - Native In-Process Chunked AVAssetResourceLoaderDelegate
+
+/// Serves bounded 128 KB HTTP Range chunks directly to AVPlayer without any local HTTP proxy.
+private final class ChunkedStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    private let realURL: URL
+    private let mimeType: String
+    private let headers: [String: String]
+    private let chunkSize: Int64 = 131_072 // 128 KB bounded Range chunks
+    let queue = DispatchQueue(label: "revera.stream.loader")
+
+    private let session: URLSession
+    private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var totalLength: Int64
+
+    init(realURL: URL, mimeType: String, knownLength: Int64 = 0, headers: [String: String] = [:]) {
+        self.realURL = realURL
+        self.mimeType = mimeType
+        self.totalLength = knownLength
+        self.headers = headers
+        let cfg = URLSessionConfiguration.default
+        cfg.httpMaximumConnectionsPerHost = 4
+        self.session = URLSession(configuration: cfg)
+    }
+
+    func cancelAll() {
+        queue.async {
+            for t in self.tasks.values { t.cancel() }
+            self.tasks.removeAll()
+            self.session.invalidateAndCancel()
+        }
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
+    ) -> Bool {
+        let key = ObjectIdentifier(loadingRequest)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.handle(loadingRequest)
+            self.queue.async { self.tasks.removeValue(forKey: key) }
+        }
+        tasks[key] = task
+        return true
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        didCancel loadingRequest: AVAssetResourceLoadingRequest
+    ) {
+        let key = ObjectIdentifier(loadingRequest)
+        tasks[key]?.cancel()
+        tasks.removeValue(forKey: key)
+    }
+
+    private func handle(_ loadingRequest: AVAssetResourceLoadingRequest) async {
+        do {
+            if let info = loadingRequest.contentInformationRequest {
+                if totalLength <= 0 {
+                    let (_, total, ct) = try await fetchChunk(start: 0, end: 1)
+                    if let total, total > 0 { totalLength = total }
+                    info.contentType = Self.uti(for: ct ?? mimeType)
+                } else {
+                    info.contentType = Self.uti(for: mimeType)
+                }
+                info.isByteRangeAccessSupported = true
+                info.contentLength = totalLength
+            }
+
+            guard let dataReq = loadingRequest.dataRequest else {
+                loadingRequest.finishLoading()
+                return
+            }
+
+            var offset = dataReq.currentOffset
+            let targetEnd: Int64
+            if dataReq.requestsAllDataToEndOfResource {
+                if totalLength <= 0 {
+                    let (_, total, _) = try await fetchChunk(start: 0, end: 1)
+                    if let total, total > 0 { totalLength = total }
+                }
+                targetEnd = totalLength > 0 ? (totalLength - 1) : (offset + chunkSize - 1)
+            } else {
+                let reqEnd = dataReq.requestedOffset + Int64(dataReq.requestedLength) - 1
+                targetEnd = totalLength > 0 ? min(reqEnd, totalLength - 1) : reqEnd
+            }
+
+            while offset <= targetEnd {
+                if Task.isCancelled || loadingRequest.isCancelled { return }
+                let chunkEnd = min(offset + chunkSize - 1, targetEnd)
+                let (bytes, total, _) = try await fetchChunk(start: offset, end: chunkEnd)
+                if let total, total > 0, totalLength <= 0 { totalLength = total }
+                if Task.isCancelled || loadingRequest.isCancelled { return }
+                guard !bytes.isEmpty else { break }
+                dataReq.respond(with: bytes)
+                offset += Int64(bytes.count)
+            }
+
+            if !Task.isCancelled && !loadingRequest.isCancelled {
+                loadingRequest.finishLoading()
+            }
+        } catch {
+            if !Task.isCancelled && !loadingRequest.isCancelled {
+                loadingRequest.finishLoading(with: error)
+            }
+        }
+    }
+
+    private func fetchChunk(start: Int64, end: Int64) async throws -> (Data, Int64?, String?) {
+        var req = URLRequest(url: realURL)
+        req.timeoutInterval = 15
+        req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw NSError(domain: "ReveraStreamHTTP", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code) at bytes \(start)-\(end)"])
+        }
+        var total: Int64?
+        if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+           let slash = cr.split(separator: "/").last,
+           let parsed = Int64(slash) {
+            total = parsed
+        }
+        return (data, total, http.mimeType)
+    }
+
+    private static func uti(for mime: String) -> String {
+        let lower = mime.lowercased()
+        if lower.contains("flac") { return "org.xiph.flac" }
+        if lower.contains("mp4") || lower.contains("m4a") { return UTType.mpeg4Audio.identifier }
+        if lower.contains("mpeg") { return UTType.mp3.identifier }
+        return UTType(mimeType: lower)?.identifier ?? UTType.mpeg4Audio.identifier
     }
 }

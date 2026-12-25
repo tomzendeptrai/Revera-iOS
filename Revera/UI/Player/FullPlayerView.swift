@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Exact match for Revera's Immersive Player (immersive-player.jpg) & Classic Player (player.jpg),
-// with full looping Spotify Canvas / Apple Music animated covers, Quality Sheet, Queue, and Synced Lyrics.
+// Native Apple Liquid Glass Full Player (Immersive & Classic looks), Animated Covers, Quality Sheet, and Queue Sheet.
 
 import SwiftUI
 import UIKit
@@ -31,6 +30,9 @@ public struct FullPlayerView: View {
                 VStack(spacing: 16) {
                     Text("Nothing Playing").foregroundStyle(.white)
                     Button("Close") { dismiss() }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .reveraGlassCapsule()
                 }
             }
         }
@@ -44,16 +46,18 @@ public struct FullPlayerView: View {
             QueueSheetView()
                 .environmentObject(theme)
                 .environmentObject(player)
+                .reveraSheetMaterial()
         }
         .sheet(isPresented: $showQualitySheet) {
             SoundQualitySheetView()
+                .environmentObject(app)
                 .environmentObject(theme)
                 .environmentObject(player)
-                .environmentObject(app.extensions)
+                .reveraSheetMaterial()
         }
     }
 
-    // MARK: - Backdrop (Mesh / Blurred Artwork OR Full-bleed Spotify Canvas Video)
+    // MARK: - Backdrop (Blurred Artwork Mesh OR Full-bleed Spotify Canvas Video)
 
     @ViewBuilder
     private var backdropLayer: some View {
@@ -62,21 +66,21 @@ public struct FullPlayerView: View {
                 LoopingVideoView(url: canvas.videoURL, isPaused: !player.isPlaying)
                     .ignoresSafeArea()
                 LinearGradient(
-                    colors: [.black.opacity(0.35), .black.opacity(0.2), .black.opacity(0.75)],
+                    colors: [.black.opacity(0.35), .black.opacity(0.2), .black.opacity(0.78)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
                 .ignoresSafeArea()
             } else {
-                Color(hex: theme.lookMode == .immersive ? "#2B2B2E" : "#153827").ignoresSafeArea()
+                Color(hex: theme.lookMode == .immersive ? "#1C1C20" : "#153827").ignoresSafeArea()
                 if let url = player.currentTrack?.coverURL {
                     AsyncImage(url: url) { phase in
                         if case .success(let img) = phase {
                             img.resizable()
                                 .aspectRatio(contentMode: .fill)
-                                .blur(radius: 65)
+                                .blur(radius: 68)
                                 .scaleEffect(1.3)
-                                .opacity(0.65)
+                                .opacity(0.68)
                                 .ignoresSafeArea()
                         }
                     }
@@ -91,12 +95,12 @@ public struct FullPlayerView: View {
         }
     }
 
-    // MARK: - Immersive Player (matches immersive-player.jpg)
+    // MARK: - Immersive Liquid Glass Player
 
     private func immersiveBody(_ track: Track) -> some View {
         VStack(spacing: 0) {
             Capsule()
-                .fill(Color.white.opacity(0.35))
+                .fill(Color.white.opacity(0.38))
                 .frame(width: 40, height: 5)
                 .padding(.top, 10)
                 .onTapGesture { dismiss() }
@@ -104,10 +108,10 @@ public struct FullPlayerView: View {
             Spacer(minLength: 14)
 
             if !(theme.animatedCoversEnabled && player.animatedCover?.isSquare == false) {
-                squareCoverView(track, cornerRadius: 14)
+                squareCoverView(track, cornerRadius: 16)
                     .frame(maxWidth: 330, maxHeight: 330)
                     .aspectRatio(1, contentMode: .fit)
-                    .shadow(color: .black.opacity(0.45), radius: 22, y: 12)
+                    .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
                     .padding(.horizontal, 24)
             } else {
                 Spacer()
@@ -115,9 +119,9 @@ public struct FullPlayerView: View {
 
             Spacer(minLength: 18)
 
-            // Title, Artist, Extension Quality Line + Star & Menu circles
+            // Title, Artist, Lossless Badge + Liquid Glass Star & Menu buttons
             HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(track.name)
                         .font(.title3.weight(.bold))
                         .foregroundStyle(.white)
@@ -129,55 +133,73 @@ public struct FullPlayerView: View {
 
                     Button { showQualitySheet = true } label: {
                         HStack(spacing: 5) {
-                            if player.activeStream?.codec?.lowercased() == "flac" {
-                                Image(systemName: "hifispeaker.fill").font(.caption2)
+                            if player.activeStream?.isLossless == true {
+                                Image(systemName: "waveform")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(theme.accent)
                             }
-                            Text(player.activeStream?.qualityLine ?? (player.isLoading ? "Resolving audio..." : "Tap for source info"))
-                                .font(.caption)
+                            Text(player.activeStream?.qualityLine ?? (player.isLoading ? "Resolving stream..." : "Tap for audio source"))
+                                .font(.caption2.weight(.semibold))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .reveraGlassCapsule(interactive: true)
                     }
+                    .buttonStyle(.plain)
+                    .padding(.top, 2)
                 }
                 Spacer()
-                Button { player.toggleLikeCurrentTrack() } label: {
-                    Image(systemName: player.isCurrentTrackLiked ? "star.fill" : "star")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(player.isCurrentTrackLiked ? theme.accent : .white)
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.18))
-                        .clipShape(Circle())
-                }
-                Menu {
-                    Button { showQualitySheet = true } label: { Label("Sound quality & source", systemImage: "waveform") }
-                    Button { showLyrics = true } label: { Label("Synced Lyrics", systemImage: "quote.bubble") }
-                    Button { showQueue = true } label: { Label("Queue", systemImage: "list.bullet") }
-                    if let canvas = player.animatedCover {
-                        Label("Animated cover: \(canvas.source)", systemImage: "sparkles.tv")
+
+                ReveraGlassGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button { player.toggleLikeCurrentTrack() } label: {
+                            Image(systemName: player.isCurrentTrackLiked ? "star.fill" : "star")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(player.isCurrentTrackLiked ? theme.accent : .white)
+                                .frame(width: 38, height: 38)
+                                .reveraGlassCircle(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+
+                        Menu {
+                            Button { showQualitySheet = true } label: { Label("Sound Quality & Sources", systemImage: "waveform") }
+                            Button { player.retryCurrentTrack() } label: { Label("Retry Stream", systemImage: "arrow.clockwise") }
+                            Button { showLyrics = true } label: { Label("Synced Lyrics", systemImage: "quote.bubble") }
+                            Button { showQueue = true } label: { Label("Queue", systemImage: "list.bullet") }
+                            if let canvas = player.animatedCover {
+                                Label("Cover: \(canvas.source)", systemImage: "sparkles.tv")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 38, height: 38)
+                                .reveraGlassCircle(interactive: true)
+                        }
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.18))
-                        .clipShape(Circle())
                 }
             }
             .padding(.horizontal, 24)
 
             if let err = player.playbackError {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red.opacity(0.95))
-                    .padding(.horizontal, 24)
-                    .padding(.top, 6)
+                HStack(spacing: 8) {
+                    Text(err).font(.caption).foregroundStyle(.red.opacity(0.95)).lineLimit(2)
+                    Spacer()
+                    Button("Retry") { player.retryCurrentTrack() }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .reveraGlassCapsule()
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 8)
             }
 
-            // Progress Scrubber
             scrubberView(remainingNegative: true)
                 .padding(.horizontal, 24)
-                .padding(.top, 18)
+                .padding(.top, 16)
 
             // Main Transport Controls
             HStack(spacing: 48) {
@@ -188,7 +210,7 @@ public struct FullPlayerView: View {
                 }
                 Button { player.togglePlayPause() } label: {
                     if player.isLoading {
-                        ProgressView().tint(.white).scaleEffect(1.4)
+                        ProgressView().tint(.white).scaleEffect(1.35)
                     } else {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 46))
@@ -202,7 +224,7 @@ public struct FullPlayerView: View {
                         .foregroundStyle(.white)
                 }
             }
-            .padding(.top, 16)
+            .padding(.top, 14)
 
             // Volume Slider
             HStack(spacing: 10) {
@@ -212,31 +234,40 @@ public struct FullPlayerView: View {
                 Image(systemName: "speaker.wave.3.fill").font(.caption2).foregroundStyle(.white.opacity(0.6))
             }
             .padding(.horizontal, 24)
-            .padding(.top, 18)
+            .padding(.top, 16)
 
-            // Bottom 3-button row (Lyrics, Output Capsule, Queue) matching immersive-player.jpg
-            HStack {
-                Button { showLyrics = true } label: {
-                    Image(systemName: "quote.bubble")
-                        .font(.title3)
-                        .foregroundStyle(.white.opacity(0.85))
-                        .frame(width: 48, height: 42)
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    AirPlayRouteButton(tintColor: .white)
-                        .frame(width: 28, height: 28)
-                }
-                .padding(.horizontal, 28)
-                .padding(.vertical, 6)
-                .background(Color.white.opacity(0.16))
-                .clipShape(Capsule())
-                Spacer()
-                Button { showQueue = true } label: {
-                    Image(systemName: "list.bullet")
-                        .font(.title3)
-                        .foregroundStyle(.white.opacity(0.85))
-                        .frame(width: 48, height: 42)
+            // Bottom Liquid Glass Action Bar (Lyrics, AirPlay, Queue)
+            ReveraGlassGroup(spacing: 16) {
+                HStack {
+                    Button { showLyrics = true } label: {
+                        Image(systemName: "quote.bubble")
+                            .font(.title3)
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 48, height: 44)
+                            .reveraGlassCircle(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        AirPlayRouteButton(tintColor: .white)
+                            .frame(width: 28, height: 28)
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 8)
+                    .reveraGlassCapsule(interactive: true)
+
+                    Spacer()
+
+                    Button { showQueue = true } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.title3)
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 48, height: 44)
+                            .reveraGlassCircle(interactive: true)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 28)
@@ -245,18 +276,19 @@ public struct FullPlayerView: View {
         }
     }
 
-    // MARK: - Classic Player (matches player.jpg)
+    // MARK: - Classic Player
 
     private func classicBody(_ track: Track) -> some View {
         VStack(spacing: 0) {
-            // Top bar
             HStack {
                 Button { dismiss() } label: {
                     Image(systemName: "chevron.down")
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 38, height: 38)
+                        .reveraGlassCircle(interactive: true)
                 }
+                .buttonStyle(.plain)
                 Spacer()
                 VStack(spacing: 1) {
                     Text("PLAYING FROM")
@@ -272,8 +304,10 @@ public struct FullPlayerView: View {
                     Image(systemName: "ellipsis")
                         .font(.title3)
                         .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 38, height: 38)
+                        .reveraGlassCircle(interactive: true)
                 }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
@@ -281,7 +315,7 @@ public struct FullPlayerView: View {
             Spacer(minLength: 14)
 
             if !(theme.animatedCoversEnabled && player.animatedCover?.isSquare == false) {
-                squareCoverView(track, cornerRadius: 10)
+                squareCoverView(track, cornerRadius: 12)
                     .frame(maxWidth: 330, maxHeight: 330)
                     .aspectRatio(1, contentMode: .fit)
                     .shadow(color: .black.opacity(0.4), radius: 18, y: 10)
@@ -292,7 +326,6 @@ public struct FullPlayerView: View {
 
             Spacer(minLength: 18)
 
-            // Title + Artist + Green Checkmark
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(track.name)
@@ -314,14 +347,19 @@ public struct FullPlayerView: View {
             .padding(.horizontal, 24)
 
             if let err = player.playbackError {
-                Text(err).font(.caption).foregroundStyle(.red).padding(.horizontal, 24).padding(.top, 4)
+                HStack {
+                    Text(err).font(.caption).foregroundStyle(.red).lineLimit(1)
+                    Spacer()
+                    Button("Retry") { player.retryCurrentTrack() }.font(.caption.bold()).foregroundStyle(.white)
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 4)
             }
 
             scrubberView(remainingNegative: false)
                 .padding(.horizontal, 24)
                 .padding(.top, 14)
 
-            // Classic Transport Row (Shuffle, Prev, White Circle Play/Pause, Next, Repeat)
             HStack {
                 Button { player.shuffle.toggle() } label: {
                     Image(systemName: "shuffle")
@@ -359,7 +397,6 @@ public struct FullPlayerView: View {
             .padding(.horizontal, 24)
             .padding(.top, 12)
 
-            // Output + Quality Badge + Queue Row
             HStack {
                 HStack(spacing: 6) {
                     AirPlayRouteButton(tintColor: UIColor(theme.accent))
@@ -379,9 +416,8 @@ public struct FullPlayerView: View {
                 }
             }
             .padding(.horizontal, 24)
-            .padding(.top, 16)
+            .padding(.top, 14)
 
-            // Classic Lyrics Card Peek at bottom (matches player.jpg)
             Button { showLyrics = true } label: {
                 HStack {
                     Text("Lyrics")
@@ -392,16 +428,15 @@ public struct FullPlayerView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(8)
-                        .background(Color.black.opacity(0.28))
-                        .clipShape(Circle())
+                        .background(Color.black.opacity(0.28), in: Circle())
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
-                .background(Color.white.opacity(0.16))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .reveraGlassCard(cornerRadius: 16, interactive: true)
             }
+            .buttonStyle(.plain)
             .padding(.horizontal, 18)
-            .padding(.top, 16)
+            .padding(.top, 14)
             .padding(.bottom, 12)
         }
     }
@@ -459,7 +494,7 @@ struct QueueSheetView: View {
                 if let current = player.currentTrack {
                     Section("Now Playing") {
                         TrackRowView(track: current) { dismiss() }
-                            .listRowBackground(theme.surface)
+                            .listRowBackground(Color.white.opacity(0.06))
                     }
                 }
                 if player.currentIndex + 1 < player.queue.count {
@@ -470,13 +505,12 @@ struct QueueSheetView: View {
                                 player.skipToQueueIndex(actualIndex)
                                 dismiss()
                             }
-                            .listRowBackground(theme.surface)
+                            .listRowBackground(Color.white.opacity(0.06))
                         }
                     }
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(theme.background)
             .navigationTitle("Queue")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -489,12 +523,12 @@ struct QueueSheetView: View {
     }
 }
 
-// MARK: - Sound Quality & "Why this source?" Sheet
+// MARK: - Sound Quality & Source Diagnostics Sheet
 
 struct SoundQualitySheetView: View {
+    @EnvironmentObject var app: AppState
     @EnvironmentObject var theme: ThemeManager
     @EnvironmentObject var player: AudioPlayerEngine
-    @EnvironmentObject var extensions: ExtensionManager
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -502,18 +536,24 @@ struct SoundQualitySheetView: View {
             List {
                 Section("Active Stream") {
                     if let s = player.activeStream {
-                        LabeledContent("Source", value: s.providerName)
+                        LabeledContent("Provider", value: s.providerName)
                         LabeledContent("Quality", value: s.qualityLine)
                         if let codec = s.codec { LabeledContent("Codec", value: codec.uppercased()) }
                         if let bd = s.bitDepth { LabeledContent("Bit Depth", value: "\(bd)-bit") }
                         if let sr = s.sampleRate { LabeledContent("Sample Rate", value: "\(sr) Hz") }
-                        if s.dashManifestBase64 != nil { LabeledContent("Transport", value: "DASH-FLAC Remux") }
-                        if s.transform != nil { LabeledContent("Transform", value: "Blowfish-CBC Pattern") }
+                        if s.dashManifestBase64 != nil { LabeledContent("Transport", value: "DASH-FLAC Native Remux") }
                     } else {
                         Text("No active stream").foregroundStyle(theme.muted)
                     }
+                    Button("Retry Playback") {
+                        player.retryCurrentTrack()
+                        dismiss()
+                    }
+                    .foregroundStyle(theme.accent)
                 }
-                Section("Why this source?") {
+                .listRowBackground(Color.white.opacity(0.06))
+
+                Section("Source Resolution Log") {
                     ForEach(player.lastAttempts) { attempt in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
@@ -529,9 +569,9 @@ struct SoundQualitySheetView: View {
                         }
                     }
                 }
+                .listRowBackground(Color.white.opacity(0.06))
             }
             .scrollContentBackground(.hidden)
-            .background(theme.background)
             .navigationTitle("Sound Quality")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

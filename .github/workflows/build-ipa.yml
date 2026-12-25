@@ -11,14 +11,15 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-15
+    runs-on: macos-26
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode
+      - name: Select latest Xcode 26
         run: |
+          ls -d /Applications/Xcode*.app || true
           xcodebuild -version
           swift --version
 
@@ -49,19 +50,19 @@ jobs:
           APP_PATH="build/Build/Products/Release-iphoneos/Revera.app"
           test -d "$APP_PATH"
           cp -R "$APP_PATH" Payload/Revera.app
-          zip -r9 "Revera-1.1.0-iOS-unsigned.ipa" Payload
-          ls -lh "Revera-1.1.0-iOS-unsigned.ipa"
-          shasum -a 256 "Revera-1.1.0-iOS-unsigned.ipa"
+          zip -r9 "Revera-1.2.0-iOS-unsigned.ipa" Payload
+          ls -lh "Revera-1.2.0-iOS-unsigned.ipa"
+          shasum -a 256 "Revera-1.2.0-iOS-unsigned.ipa"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: Revera-iOS-IPA
-          path: Revera-1.1.0-iOS-unsigned.ipa
+          path: Revera-1.2.0-iOS-unsigned.ipa
           retention-days: 90
 
       - name: Attach IPA to GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: Revera-1.1.0-iOS-unsigned.ipa
+          files: Revera-1.2.0-iOS-unsigned.ipa

@@ -6,7 +6,7 @@ public struct SettingsView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var theme: ThemeManager
     @EnvironmentObject var auth: SpotifyAuthManager
-    @EnvironmentObject var extensions: ExtensionManager
+    @EnvironmentObject var lossless: LosslessSettings
     @Environment(\.dismiss) private var dismiss
 
     public var body: some View {
@@ -37,10 +37,33 @@ public struct SettingsView: View {
                     .foregroundStyle(Color(hex: "#1DB954"))
                 }
             }
-            .listRowBackground(theme.surface)
+            .listRowBackground(Color.white.opacity(0.06))
 
-            Section("Display & Look") {
-                Picker("Look", selection: $theme.lookMode) {
+            Section("Native Lossless Audio") {
+                NavigationLink {
+                    LosslessSourcesView()
+                        .environmentObject(app)
+                        .environmentObject(theme)
+                        .environmentObject(lossless)
+                } label: {
+                    HStack {
+                        Label("Tidal · Qobuz · Amazon · Ad-Free", systemImage: "hifispeaker.2.fill")
+                        Spacer()
+                        Text(lossless.qualityTier == .hiRes ? "Hi-Res" : (lossless.qualityTier == .lossless ? "FLAC" : "AAC"))
+                            .font(.caption)
+                            .foregroundStyle(theme.accent)
+                    }
+                }
+
+                Button("Clear Stream Cache") {
+                    Task { await app.resolver.clearCache() }
+                }
+                .foregroundStyle(theme.accent)
+            }
+            .listRowBackground(Color.white.opacity(0.06))
+
+            Section("Display & Liquid Glass") {
+                Picker("Player Style", selection: $theme.lookMode) {
                     ForEach(LookMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
                     }
@@ -55,35 +78,7 @@ public struct SettingsView: View {
                 Toggle("Animated Covers & Canvas", isOn: $theme.animatedCoversEnabled)
                     .tint(theme.accent)
             }
-            .listRowBackground(theme.surface)
-
-            Section("Audio Sources & Extensions") {
-                NavigationLink {
-                    ExtensionsView()
-                        .environmentObject(app)
-                        .environmentObject(theme)
-                        .environmentObject(extensions)
-                } label: {
-                    HStack {
-                        Label("Manage Lossless Extensions", systemImage: "puzzlepiece.extension")
-                        Spacer()
-                        Text("\(extensions.audioSourceExtensions.count) active")
-                            .font(.caption)
-                            .foregroundStyle(theme.muted)
-                    }
-                }
-                // Inline playback settings of the top active audio extension (Revera settings.section spec).
-                if let topAudioExt = extensions.audioSourceExtensions.first,
-                   let playbackSpecs = topAudioExt.manifest.settings?.filter({ $0.section == "playback" }),
-                   !playbackSpecs.isEmpty {
-                    NavigationLink("\(topAudioExt.manifest.name) Quality & Options") {
-                        ExtensionDetailSettingsView(ext: topAudioExt)
-                            .environmentObject(theme)
-                            .environmentObject(extensions)
-                    }
-                }
-            }
-            .listRowBackground(theme.surface)
+            .listRowBackground(Color.white.opacity(0.06))
 
             Section("Lyrics") {
                 Toggle("Word-by-Word Karaoke Sync", isOn: $theme.wordByWordLyrics)
@@ -97,23 +92,22 @@ public struct SettingsView: View {
                 }
                 .foregroundStyle(theme.accent)
             }
-            .listRowBackground(theme.surface)
+            .listRowBackground(Color.white.opacity(0.06))
 
             Section("About & License") {
-                LabeledContent("Version", value: "1.1.0 (iOS)")
+                LabeledContent("Version", value: "1.2.0 (iOS Liquid Glass)")
                 VStack(alignment: .leading, spacing: 6) {
                     Text("GPL-3.0 Open Source")
                         .font(.caption.weight(.semibold))
-                    Text("Derived from Revera (github.com/caruno-git/Revera) and Myspoti (github.com/kota-zo/myspoti). Complete source code licensed under GNU GPL v3.0.")
+                    Text("Derived from Revera (github.com/caruno-git/Revera), Myspoti (github.com/kota-zo/myspoti), and Mornye providers (LGPL-3.0). Native Apple SwiftUI & Liquid Glass.")
                         .font(.caption2)
                         .foregroundStyle(theme.muted)
                 }
                 .padding(.vertical, 4)
             }
-            .listRowBackground(theme.surface)
+            .listRowBackground(Color.white.opacity(0.06))
         }
         .scrollContentBackground(.hidden)
-        .background(theme.background)
         .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

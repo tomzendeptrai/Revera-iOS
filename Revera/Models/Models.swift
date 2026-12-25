@@ -300,15 +300,6 @@ public struct Lyrics: Codable, Hashable, Sendable {
 
 // MARK: - Audio Stream Models
 
-public struct FileTransformSpec: Codable, Hashable, Sendable {
-    public let algorithm: String
-    public let keyHex: String
-    public let ivHex: String
-    public let segmentBytes: Int
-    public let every: Int
-    public let offset: Int
-}
-
 public struct AudioStreamDescriptor: Sendable {
     public let url: URL?
     public let dashManifestBase64: String?
@@ -321,7 +312,16 @@ public struct AudioStreamDescriptor: Sendable {
     public let providerId: String?
     public let providerName: String
     public let expiresAt: Date?
-    public let transform: FileTransformSpec?
+
+    public var isLossless: Bool {
+        let c = (codec ?? "").lowercased()
+        let m = (mimeType ?? "").lowercased()
+        return c.contains("flac") || c.contains("alac") || m.contains("flac") || (bitDepth ?? 0) >= 16
+    }
+
+    public var isHiRes: Bool {
+        (bitDepth ?? 0) > 16 || (sampleRate ?? 0) > 48_000
+    }
 
     public var qualityLine: String {
         var parts: [String] = []

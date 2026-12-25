@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Derived from Myspoti / Revera base/api-spotify (Gql.kt, SpotifyLibrary.kt, SpotifyContent.kt, SpotifyMore.kt, Mappers.kt).
+// Derived from Myspoti / Revera base/api-spotify with automatic Spotify Web API v1 fallbacks
+// so playlists, tracks, albums, artists, search, and ISRCs load reliably even if Pathfinder hashes rotate.
 
 import Foundation
 
@@ -93,9 +94,9 @@ public actor SpotifyClient {
                 "client_id": web.clientId,
                 "js_sdk_data": [
                     "device_brand": "Apple",
-                    "device_model": "iPhone",
-                    "os": "ios",
-                    "os_version": "17.0",
+                    "device_model": "Macintosh",
+                    "os": "macos",
+                    "os_version": "10_15_7",
                     "device_id": deviceId,
                     "device_type": "computer"
                 ]
@@ -130,6 +131,7 @@ public actor SpotifyClient {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.httpBody = body
+        req.timeoutInterval = 15
         req.setValue("Bearer \(web.accessToken)", forHTTPHeaderField: "authorization")
         req.setValue(clientToken, forHTTPHeaderField: "client-token")
         req.setValue("WebPlayer", forHTTPHeaderField: "app-platform")
@@ -187,19 +189,30 @@ public actor SpotifyClient {
         return root
     }
 
-    // MARK: - Profile, Home, Library, Playlists
+    // MARK: - Profile, Home, Library, Playlists (Pathfinder + Web API v1 fallback)
 
     public func userProfile() async throws -> UserProfile {
-        let root = try await gqlQuery("profileAttributes", variables: [:])
-        let p = root.dict("data.me.profile")
-        let username = p?.str("username") ?? ""
-        let name = p?.str("name") ?? username
-        let avatar = p?.array("avatar.sources").first?.str("url")
-        return UserProfile(username: username, displayName: name.isEmpty ? "Spotify User" : name, avatarURL: avatar)
+        if let root = try? await gqlQuery("profileAttributes", variables: [:]),
+           let p = root.dict("data.me.profile") {
+            let username = p.str("username") ?? ""
+            let name = p.str("name") ?? username
+            let avatar = p.array("avatar.sources").first?.str("url")
+            if !name.isEmpty {
+                return UserProfile(username: username, displayName: name, avatarURL: avatar)
+            }
+        }
+        // Fallback: Web API /v1/me
+        if let me = try? await getJSON("https://api.spotify.com/v1/me") {
+            let id = me.str("id") ?? ""
+            let name = me.str("display_name") ?? id
+            let avatar = me.array("images").first?.str("url")
+            return UserProfile(username: id, displayName: name.isEmpty ? "Spotify User" : name, avatarURL: avatar)
+        }
+        return UserProfile(username: "", displayName: "Spotify User", avatarURL: nil)
     }
 
     public func homeFeed(facet: String = "", itemsPerShelf: Int = 12) async throws -> HomeFeed {
-        let root = try await gqlQuery("home", variables: [
+        if let root = try? await gqlQuery("home", variables: [
             "timeZone": TimeZone.current.identifier,
             "sp_t": "",
             "facet": facet,
@@ -207,41 +220,70 @@ public actor SpotifyClient {
             "homeEndUserIntegration": "INTEGRATION_WEB_PLAYER",
             "includeEpisodeContentRatingsV2": true,
             "includeHomeChapterVideoCards": false
-        ])
-        let home = root.dict("data.home") ?? [:]
-        let greeting = home.str("greeting.transformedLabel") ?? Self.defaultGreeting()
-        let chips = home.array("homeChips").compactMap { c -> HomeChip? in
-            guard let id = c.str("id"), !id.isEmpty,
-                  let label = c.str("label.transformedLabel"), !label.isEmpty else { return nil }
-            return HomeChip(id: id, label: label)
+        ]),
+        let home = root.dict("data.home") {
+            let greeting = home.str("greeting.transformedLabel") ?? Self.defaultGreeting()
+            let chips = home.array("homeChips").compactMap { c -> HomeChip? in
+                guard let id = c.str("id"), !id.isEmpty,
+                      let label = c.str("label.transformedLabel"), !label.isEmpty else { return nil }
+                return HomeChip(id: id, label: label)
+            }
+            var shortcuts: [MediaCard] = []
+            var shelves: [HomeShelf] = []
+            for section in home.array("sectionContainer.sections.items") {
+                let typeName = section.dict("data")?.str("__typename") ?? section.str("__typename") ?? ""
+                if Self.isPromotion(typeName) { continue }
+                let cards = section.array("sectionItems.items").compactMap { item -> MediaCard? in
+                    let cType = item.dict("content")?.str("__typename") ?? ""
+                    let dType = item.dict("content.data")?.str("__typename") ?? ""
+                    if Self.isPromotion(cType) || Self.isPromotion(dType) { return nil }
+                    return Self.parseCard(item.dict("content"))
+                }
+                if cards.isEmpty { continue }
+                if typeName.contains("Shortcuts") || (shortcuts.isEmpty && (section.dict("data")?.str("title.transformedLabel") ?? "").isEmpty) {
+                    shortcuts = cards
+                } else {
+                    let title = section.dict("data")?.str("title.transformedLabel") ?? "Recommended"
+                    let uri = section.str("uri") ?? UUID().uuidString
+                    shelves.append(HomeShelf(id: uri, title: title, items: cards, isShortcuts: false))
+                }
+            }
+            if !shortcuts.isEmpty || !shelves.isEmpty {
+                return HomeFeed(greeting: greeting, chips: chips, shortcuts: shortcuts, shelves: shelves)
+            }
         }
-        var shortcuts: [MediaCard] = []
+
+        // Fallback: build Home feed cleanly from user's playlists & recently played via Web API v1.
+        let playlists = (try? await libraryItemsWebAPI(offset: 0, limit: 20)) ?? []
+        let liked = MediaCard(uri: "spotify:liked", kind: .likedSongs, title: "Liked Songs", subtitle: "Playlist", images: [])
+        let shortcutCards = [liked] + playlists.prefix(7).map {
+            MediaCard(uri: $0.uri, kind: $0.kind, title: $0.name, subtitle: $0.subtitle, images: $0.images)
+        }
         var shelves: [HomeShelf] = []
-        for section in home.array("sectionContainer.sections.items") {
-            let typeName = section.dict("data")?.str("__typename") ?? section.str("__typename") ?? ""
-            if Self.isPromotion(typeName) { continue }
-            let cards = section.array("sectionItems.items").compactMap { item -> MediaCard? in
-                let cType = item.dict("content")?.str("__typename") ?? ""
-                let dType = item.dict("content.data")?.str("__typename") ?? ""
-                if Self.isPromotion(cType) || Self.isPromotion(dType) { return nil }
-                return Self.parseCard(item.dict("content"))
+        if !playlists.isEmpty {
+            let cards = playlists.map { MediaCard(uri: $0.uri, kind: $0.kind, title: $0.name, subtitle: $0.subtitle, images: $0.images) }
+            shelves.append(HomeShelf(id: "your-playlists", title: "Your Playlists", items: cards, isShortcuts: false))
+        }
+        if let recent = try? await getJSON("https://api.spotify.com/v1/me/player/recently-played?limit=15") {
+            let recentCards = recent.array("items").compactMap { item -> MediaCard? in
+                guard let tr = item.dict("track"), let album = tr.dict("album"),
+                      let aUri = album.str("uri"), let aName = album.str("name") else { return nil }
+                let imgs = Self.parseWebAPIImages(album.array("images"))
+                let artist = album.array("artists").first?.str("name")
+                return MediaCard(uri: aUri, kind: .album, title: aName, subtitle: artist, images: imgs)
             }
-            if cards.isEmpty { continue }
-            if typeName.contains("Shortcuts") || (shortcuts.isEmpty && (section.dict("data")?.str("title.transformedLabel") ?? "").isEmpty) {
-                shortcuts = cards
-            } else {
-                let title = section.dict("data")?.str("title.transformedLabel") ?? "Recommended"
-                let uri = section.str("uri") ?? UUID().uuidString
-                shelves.append(HomeShelf(id: uri, title: title, items: cards, isShortcuts: false))
+            let deduped = Array(NSOrderedSet(array: recentCards).compactMap { $0 as? MediaCard })
+            if !deduped.isEmpty {
+                shelves.append(HomeShelf(id: "recently-played", title: "Jump Back In", items: deduped, isShortcuts: false))
             }
         }
-        return HomeFeed(greeting: greeting, chips: chips, shortcuts: shortcuts, shelves: shelves)
+        return HomeFeed(greeting: Self.defaultGreeting(), chips: [], shortcuts: shortcutCards, shelves: shelves)
     }
 
     public func libraryItems(filter: String? = nil, offset: Int = 0, limit: Int = 50) async throws -> [LibraryItem] {
         var filters: [String] = []
         if let filter, !filter.isEmpty { filters.append(filter) }
-        let root = try await gqlQuery("libraryV3", variables: [
+        if let root = try? await gqlQuery("libraryV3", variables: [
             "filters": filters,
             "order": "Recents",
             "textFilter": "",
@@ -252,104 +294,189 @@ public actor SpotifyClient {
             "expandedFolders": [],
             "folderUri": NSNull(),
             "includeFoldersWhenFlattening": true
-        ])
-        let lib = root.dict("data.me.libraryV3") ?? [:]
-        return lib.array("items").compactMap { row -> LibraryItem? in
-            guard let card = Self.parseCard(row.dict("item")) else { return nil }
-            let data = row.dict("item.data")
-            let kind: MediaKind = (data?.str("__typename") == "Folder") ? .folder : card.kind
-            let count = data?.int("count") ?? data?.int("playlistCount")
-            return LibraryItem(
-                uri: card.uri,
-                kind: kind,
-                name: card.title,
-                subtitle: card.subtitle,
-                images: card.images,
-                pinned: row.bool("pinned") ?? false,
-                count: count
-            )
+        ]),
+        let lib = root.dict("data.me.libraryV3") {
+            let items = lib.array("items").compactMap { row -> LibraryItem? in
+                guard let card = Self.parseCard(row.dict("item")) else { return nil }
+                let data = row.dict("item.data")
+                let kind: MediaKind = (data?.str("__typename") == "Folder") ? .folder : card.kind
+                let count = data?.int("count") ?? data?.int("playlistCount")
+                return LibraryItem(
+                    uri: card.uri,
+                    kind: kind,
+                    name: card.title,
+                    subtitle: card.subtitle,
+                    images: card.images,
+                    pinned: row.bool("pinned") ?? false,
+                    count: count
+                )
+            }
+            if !items.isEmpty { return items }
+        }
+        return try await libraryItemsWebAPI(offset: offset, limit: limit)
+    }
+
+    private func libraryItemsWebAPI(offset: Int, limit: Int) async throws -> [LibraryItem] {
+        guard let root = try await getJSON("https://api.spotify.com/v1/me/playlists?offset=\(offset)&limit=\(min(limit, 50))") else {
+            return []
+        }
+        return root.array("items").compactMap { p -> LibraryItem? in
+            guard let uri = p.str("uri"), let name = p.str("name") else { return nil }
+            let owner = p.dict("owner")?.str("display_name") ?? p.dict("owner")?.str("id")
+            let imgs = Self.parseWebAPIImages(p.array("images"))
+            let count = p.dict("tracks")?.int("total")
+            return LibraryItem(uri: uri, kind: .playlist, name: name, subtitle: owner, images: imgs, pinned: false, count: count)
         }
     }
 
     public func likedTracks(offset: Int = 0, limit: Int = 50) async throws -> (tracks: [Track], total: Int) {
-        let root = try await gqlQuery("fetchLibraryTracks", variables: ["offset": offset, "limit": limit])
-        let page = root.dict("data.me.library.tracks") ?? [:]
-        let total = page.int("totalCount") ?? 0
-        let tracks = page.array("items").compactMap { row -> Track? in
-            var data = row.dict("track.data") ?? [:]
-            if data.str("uri") == nil, let u = row.str("track._uri") {
-                data["uri"] = u
+        if let root = try? await gqlQuery("fetchLibraryTracks", variables: ["offset": offset, "limit": limit]),
+           let page = root.dict("data.me.library.tracks") {
+            let total = page.int("totalCount") ?? 0
+            let tracks = page.array("items").compactMap { row -> Track? in
+                var data = row.dict("track.data") ?? [:]
+                if data.str("uri") == nil, let u = row.str("track._uri") {
+                    data["uri"] = u
+                }
+                return Self.parseTrack(data)
             }
-            return Self.parseTrack(data)
+            if !tracks.isEmpty || total == 0 { return (tracks, total) }
         }
+        // Fallback: Web API /v1/me/tracks (includes ISRC directly!)
+        guard let root = try await getJSON("https://api.spotify.com/v1/me/tracks?offset=\(offset)&limit=\(min(limit, 50))") else {
+            return ([], 0)
+        }
+        let total = root.int("total") ?? 0
+        let tracks = root.array("items").compactMap { Self.parseWebAPITrack($0.dict("track")) }
         return (tracks, total)
     }
 
     public func playlist(uri: String) async throws -> Playlist {
-        let root = try await gqlQuery("fetchPlaylist", variables: [
+        if let root = try? await gqlQuery("fetchPlaylist", variables: [
             "uri": uri,
             "offset": 0,
             "limit": 1,
             "enableWatchFeedEntrypoint": false,
             "includeEpisodeContentRatingsV2": true
-        ])
-        guard let pl = Self.parsePlaylist(root.dict("data.playlistV2")) else {
+        ]),
+        let pl = Self.parsePlaylist(root.dict("data.playlistV2")) {
+            return pl
+        }
+        let pid = uri.split(separator: ":").last.map(String.init) ?? uri
+        guard let p = try await getJSON("https://api.spotify.com/v1/playlists/\(pid)?fields=uri,name,description,owner,images,tracks(total)") else {
             throw SpotifyClientError.invalidResponse("Playlist not found")
         }
-        return pl
+        return Playlist(
+            uri: p.str("uri") ?? uri,
+            name: p.str("name") ?? "",
+            description: p.str("description"),
+            owner: p.dict("owner")?.str("display_name"),
+            images: Self.parseWebAPIImages(p.array("images")),
+            trackCount: p.dict("tracks")?.int("total") ?? 0,
+            editable: false
+        )
     }
 
     public func playlistTracks(uri: String, offset: Int = 0, limit: Int = 100) async throws -> (tracks: [Track], total: Int) {
-        let root = try await gqlQuery("fetchPlaylistContents", variables: [
+        if let root = try? await gqlQuery("fetchPlaylistContents", variables: [
             "uri": uri,
             "offset": offset,
             "limit": limit,
             "includeEpisodeContentRatingsV2": true
-        ])
-        let content = root.dict("data.playlistV2.content") ?? [:]
-        let total = content.int("totalCount") ?? 0
-        let tracks = content.array("items").compactMap { row -> Track? in
-            Self.parseTrack(row.dict("itemV2.data"), uid: row.str("uid"))
+        ]),
+        let content = root.dict("data.playlistV2.content") {
+            let total = content.int("totalCount") ?? 0
+            let tracks = content.array("items").compactMap { row -> Track? in
+                Self.parseTrack(row.dict("itemV2.data"), uid: row.str("uid"))
+            }
+            if !tracks.isEmpty || total == 0 { return (tracks, total) }
         }
+        // Fallback: Web API /v1/playlists/{id}/tracks (includes ISRC directly!)
+        let pid = uri.split(separator: ":").last.map(String.init) ?? uri
+        guard let root = try await getJSON("https://api.spotify.com/v1/playlists/\(pid)/tracks?offset=\(offset)&limit=\(min(limit, 100))") else {
+            return ([], 0)
+        }
+        let total = root.int("total") ?? 0
+        let tracks = root.array("items").compactMap { Self.parseWebAPITrack($0.dict("track")) }
         return (tracks, total)
     }
 
     public func albumDetails(uri: String, offset: Int = 0, limit: Int = 50) async throws -> (album: Album, tracks: [Track]) {
-        let root = try await gqlQuery("getAlbum", variables: [
+        if let root = try? await gqlQuery("getAlbum", variables: [
             "uri": uri,
             "locale": "",
             "offset": offset,
             "limit": limit
-        ])
-        guard let union = root.dict("data.albumUnion"),
-              let album = Self.parseAlbum(union) else {
+        ]),
+        let union = root.dict("data.albumUnion"),
+        let album = Self.parseAlbum(union) {
+            let albumRef = AlbumRef(uri: album.uri, name: album.name, images: album.images)
+            let tracks = union.array("tracksV2.items").compactMap { row -> Track? in
+                guard let t = Self.parseTrack(row.dict("track"), uid: row.str("uid")) else { return nil }
+                if t.album == nil {
+                    return Track(uri: t.uri, name: t.name, durationMs: t.durationMs, artists: t.artists, album: albumRef, explicit: t.explicit, playable: t.playable, uid: t.uid, isrc: t.isrc)
+                }
+                return t
+            }
+            if !tracks.isEmpty { return (album, tracks) }
+        }
+        let aid = uri.split(separator: ":").last.map(String.init) ?? uri
+        guard let a = try await getJSON("https://api.spotify.com/v1/albums/\(aid)") else {
             throw SpotifyClientError.invalidResponse("Album not found")
         }
-        let albumRef = AlbumRef(uri: album.uri, name: album.name, images: album.images)
-        let tracks = union.array("tracksV2.items").compactMap { row -> Track? in
-            guard let t = Self.parseTrack(row.dict("track"), uid: row.str("uid")) else { return nil }
-            if t.album == nil {
-                return Track(uri: t.uri, name: t.name, durationMs: t.durationMs, artists: t.artists, album: albumRef, explicit: t.explicit, playable: t.playable, uid: t.uid, isrc: t.isrc)
-            }
-            return t
+        let imgs = Self.parseWebAPIImages(a.array("images"))
+        let artists = a.array("artists").compactMap { ar -> ArtistRef? in
+            guard let u = ar.str("uri"), let n = ar.str("name") else { return nil }
+            return ArtistRef(uri: u, name: n)
         }
+        let album = Album(
+            uri: a.str("uri") ?? uri,
+            name: a.str("name") ?? "",
+            artists: artists,
+            images: imgs,
+            type: (a.str("album_type") ?? "ALBUM").uppercased(),
+            releaseDate: a.str("release_date"),
+            trackCount: a.int("total_tracks") ?? 0
+        )
+        let ref = AlbumRef(uri: album.uri, name: album.name, images: imgs)
+        let tracks = a.array("tracks.items").compactMap { Self.parseWebAPITrack($0, fallbackAlbum: ref) }
         return (album, tracks)
     }
 
     public func artistPage(uri: String) async throws -> ArtistPageData {
-        let root = try await gqlQuery("queryArtistOverview", variables: [
+        if let root = try? await gqlQuery("queryArtistOverview", variables: [
             "uri": uri,
             "locale": "",
             "preReleaseV2": false
-        ])
-        guard let union = root.dict("data.artistUnion"),
-              let artist = Self.parseArtist(union) else {
+        ]),
+        let union = root.dict("data.artistUnion"),
+        let artist = Self.parseArtist(union) {
+            let headerURL = Self.parseImages(union.array("headerImage.data.sources")).first.flatMap { URL(string: $0.url) }
+            let topTracks = union.array("discography.topTracks.items").compactMap { Self.parseTrack($0.dict("track"), uid: $0.str("uid")) }
+            let releases = union.array("discography.popularReleasesAlbums.items").compactMap { Self.parseAlbum($0) }
+            return ArtistPageData(artist: artist, headerImageURL: headerURL, topTracks: topTracks, popularReleases: releases)
+        }
+        let aid = uri.split(separator: ":").last.map(String.init) ?? uri
+        guard let a = try await getJSON("https://api.spotify.com/v1/artists/\(aid)") else {
             throw SpotifyClientError.invalidResponse("Artist not found")
         }
-        let headerURL = Self.parseImages(union.array("headerImage.data.sources")).first.flatMap { URL(string: $0.url) }
-        let topTracks = union.array("discography.topTracks.items").compactMap { Self.parseTrack($0.dict("track"), uid: $0.str("uid")) }
-        let releases = union.array("discography.popularReleasesAlbums.items").compactMap { Self.parseAlbum($0) }
-        return ArtistPageData(artist: artist, headerImageURL: headerURL, topTracks: topTracks, popularReleases: releases)
+        let imgs = Self.parseWebAPIImages(a.array("images"))
+        let artist = Artist(
+            uri: a.str("uri") ?? uri,
+            name: a.str("name") ?? "",
+            images: imgs,
+            followers: a.dict("followers")?.int64("total"),
+            monthlyListeners: nil,
+            verified: false
+        )
+        let top = (try? await getJSON("https://api.spotify.com/v1/artists/\(aid)/top-tracks"))?
+            .array("tracks").compactMap { Self.parseWebAPITrack($0) } ?? []
+        let rels = (try? await getJSON("https://api.spotify.com/v1/artists/\(aid)/albums?limit=15"))?
+            .array("items").compactMap { item -> Album? in
+                guard let u = item.str("uri"), let n = item.str("name") else { return nil }
+                return Album(uri: u, name: n, artists: [ArtistRef(uri: artist.uri, name: artist.name)], images: Self.parseWebAPIImages(item.array("images")), type: (item.str("album_type") ?? "ALBUM").uppercased(), releaseDate: item.str("release_date"), trackCount: item.int("total_tracks") ?? 0)
+            } ?? []
+        return ArtistPageData(artist: artist, headerImageURL: artist.imageURL, topTracks: top, popularReleases: rels)
     }
 
     public func searchAll(query: String, limit: Int = 20) async throws -> SearchResults {
@@ -374,17 +501,47 @@ public actor SpotifyClient {
         let playlists = pRes?.array("data.searchV2.playlists.items").compactMap { Self.parsePlaylist($0.dict("data")) } ?? []
         let albums = alRes?.array("data.searchV2.albumsV2.items").compactMap { Self.parseAlbum($0.dict("data")) } ?? []
         let artists = arRes?.array("data.searchV2.artists.items").compactMap { Self.parseArtist($0.dict("data")) } ?? []
-        return SearchResults(tracks: tracks, playlists: playlists, albums: albums, artists: artists)
+        if !tracks.isEmpty || !playlists.isEmpty || !albums.isEmpty || !artists.isEmpty {
+            return SearchResults(tracks: tracks, playlists: playlists, albums: albums, artists: artists)
+        }
+        // Fallback: Web API /v1/search
+        let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        guard let root = try await getJSON("https://api.spotify.com/v1/search?q=\(q)&type=track,playlist,album,artist&limit=\(min(limit, 20))") else {
+            return SearchResults(tracks: [], playlists: [], albums: [], artists: [])
+        }
+        let wTracks = root.array("tracks.items").compactMap { Self.parseWebAPITrack($0) }
+        let wPlaylists = root.array("playlists.items").compactMap { p -> Playlist? in
+            guard let u = p.str("uri"), let n = p.str("name") else { return nil }
+            return Playlist(uri: u, name: n, description: p.str("description"), owner: p.dict("owner")?.str("display_name"), images: Self.parseWebAPIImages(p.array("images")), trackCount: p.dict("tracks")?.int("total") ?? 0, editable: false)
+        }
+        let wAlbums = root.array("albums.items").compactMap { a -> Album? in
+            guard let u = a.str("uri"), let n = a.str("name") else { return nil }
+            let arts = a.array("artists").compactMap { ar -> ArtistRef? in
+                guard let au = ar.str("uri"), let an = ar.str("name") else { return nil }
+                return ArtistRef(uri: au, name: an)
+            }
+            return Album(uri: u, name: n, artists: arts, images: Self.parseWebAPIImages(a.array("images")), type: (a.str("album_type") ?? "ALBUM").uppercased(), releaseDate: a.str("release_date"), trackCount: a.int("total_tracks") ?? 0)
+        }
+        let wArtists = root.array("artists.items").compactMap { ar -> Artist? in
+            guard let u = ar.str("uri"), let n = ar.str("name") else { return nil }
+            return Artist(uri: u, name: n, images: Self.parseWebAPIImages(ar.array("images")), followers: ar.dict("followers")?.int64("total"), monthlyListeners: nil, verified: false)
+        }
+        return SearchResults(tracks: wTracks, playlists: wPlaylists, albums: wAlbums, artists: wArtists)
     }
 
     public func setTrackLiked(uri: String, liked: Bool) async throws {
         let op = liked ? "addToLibrary" : "removeFromLibrary"
-        _ = try await gqlQuery(op, variables: ["libraryItemUris": [uri]])
+        if (try? await gqlQuery(op, variables: ["libraryItemUris": [uri]])) != nil { return }
+        let id = uri.split(separator: ":").last.map(String.init) ?? uri
+        _ = try await send(method: liked ? "PUT" : "DELETE", urlString: "https://api.spotify.com/v1/me/tracks?ids=\(id)")
     }
 
     public func isTrackLiked(uri: String) async -> Bool {
-        guard let root = try? await gqlQuery("areEntitiesInLibrary", variables: ["uris": [uri]]) else { return false }
-        return root.array("data.lookup").first?.bool("data.saved") ?? false
+        if let root = try? await gqlQuery("areEntitiesInLibrary", variables: ["uris": [uri]]),
+           let saved = root.array("data.lookup").first?.bool("data.saved") {
+            return saved
+        }
+        return false
     }
 
     // MARK: - ISRC, Canvas & Spotify Color-Lyrics
@@ -392,15 +549,20 @@ public actor SpotifyClient {
     public func isrc(forTrackUri trackUri: String) async -> String? {
         if let cached = isrcCache[trackUri] { return cached }
         let base62Id = trackUri.split(separator: ":").last.map(String.init) ?? trackUri
-        guard let hex = Self.base62ToHex(base62Id) else { return nil }
-        guard let meta = try? await getJSON("https://spclient.wg.spotify.com/metadata/4/track/\(hex)?market=from_token") else {
-            return nil
-        }
-        for ext in meta.array("external_id") {
-            if ext.str("type") == "isrc", let id = ext.str("id"), !id.isEmpty {
-                isrcCache[trackUri] = id
-                return id
+        if let hex = Self.base62ToHex(base62Id),
+           let meta = try? await getJSON("https://spclient.wg.spotify.com/metadata/4/track/\(hex)?market=from_token") {
+            for ext in meta.array("external_id") {
+                if ext.str("type") == "isrc", let id = ext.str("id"), !id.isEmpty {
+                    isrcCache[trackUri] = id
+                    return id
+                }
             }
+        }
+        // Fallback: Web API /v1/tracks/{id}
+        if let tr = try? await getJSON("https://api.spotify.com/v1/tracks/\(base62Id)"),
+           let id = tr.dict("external_ids")?.str("isrc"), !id.isEmpty {
+            isrcCache[trackUri] = id
+            return id
         }
         return nil
     }
@@ -457,7 +619,6 @@ public actor SpotifyClient {
         let alphabet = Array("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
         var lookup: [Character: UInt32] = [:]
         for (i, ch) in alphabet.enumerated() { lookup[ch] = UInt32(i) }
-        // 128-bit integer represented as four 32-bit big-endian limbs.
         var limbs: [UInt32] = [0, 0, 0, 0]
         for ch in id {
             guard let digit = lookup[ch] else { return nil }
@@ -471,7 +632,7 @@ public actor SpotifyClient {
         return limbs.map { String(format: "%08x", $0) }.joined()
     }
 
-    // MARK: - GraphQL Mappers
+    // MARK: - GraphQL & Web API Mappers
 
     private static func isPromotion(_ typeName: String) -> Bool {
         let lower = typeName.lowercased()
@@ -490,6 +651,38 @@ public actor SpotifyClient {
             guard let url = s.str("url") else { return nil }
             return ImageAsset(url: url, width: s.int("width") ?? s.int("maxWidth"), height: s.int("height") ?? s.int("maxHeight"))
         }
+    }
+
+    private static func parseWebAPIImages(_ sources: [[String: Any]]) -> [ImageAsset] {
+        sources.compactMap { s in
+            guard let url = s.str("url") else { return nil }
+            return ImageAsset(url: url, width: s.int("width"), height: s.int("height"))
+        }
+    }
+
+    private static func parseWebAPITrack(_ t: [String: Any]?, fallbackAlbum: AlbumRef? = nil) -> Track? {
+        guard let t, let uri = t.str("uri"), uri.hasPrefix("spotify:track:") else { return nil }
+        let name = t.str("name") ?? ""
+        let dur = t.int64("duration_ms") ?? 0
+        let artists = t.array("artists").compactMap { ar -> ArtistRef? in
+            guard let au = ar.str("uri"), let an = ar.str("name") else { return nil }
+            return ArtistRef(uri: au, name: an)
+        }
+        let album: AlbumRef? = t.dict("album").map { al in
+            AlbumRef(uri: al.str("uri") ?? "", name: al.str("name") ?? "", images: parseWebAPIImages(al.array("images")))
+        } ?? fallbackAlbum
+        let isrc = t.dict("external_ids")?.str("isrc")
+        return Track(
+            uri: uri,
+            name: name,
+            durationMs: dur,
+            artists: artists,
+            album: album,
+            explicit: t.bool("explicit") ?? false,
+            playable: t.bool("is_playable") ?? true,
+            uid: nil,
+            isrc: isrc
+        )
     }
 
     private static func parseArtistRefs(_ node: [String: Any]?) -> [ArtistRef] {

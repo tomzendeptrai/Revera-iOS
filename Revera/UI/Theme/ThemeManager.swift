@@ -77,9 +77,6 @@ public final class ThemeManager: ObservableObject {
     @Published public var geniusLyricsEnabled: Bool {
         didSet { UserDefaults.standard.set(geniusLyricsEnabled, forKey: "revera.geniusLyrics") }
     }
-    @Published public var extensionOverrideAccentHex: String?
-    @Published public var extensionOverrideBackgroundHex: String?
-    @Published public var extensionOverrideSurfaceHex: String?
 
     public init() {
         let rawLook = UserDefaults.standard.string(forKey: "revera.lookMode") ?? LookMode.immersive.rawValue
@@ -102,9 +99,9 @@ public final class ThemeManager: ObservableObject {
         return ThemePalette(
             id: base.id,
             name: base.name,
-            accentHex: extensionOverrideAccentHex ?? base.accentHex,
-            backgroundHex: amoledBlack ? "#000000" : (extensionOverrideBackgroundHex ?? base.backgroundHex),
-            surfaceHex: extensionOverrideSurfaceHex ?? base.surfaceHex,
+            accentHex: base.accentHex,
+            backgroundHex: amoledBlack ? "#000000" : base.backgroundHex,
+            surfaceHex: base.surfaceHex,
             textHex: base.textHex,
             mutedHex: base.mutedHex
         )

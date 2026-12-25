@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Matches Revera's Immersive Home (immersive-home.jpg) and Classic Home (home.jpg) layouts.
+// Native Apple NavigationStack + Liquid Glass Home View supporting Revera's Immersive & Classic card layouts.
 
 import SwiftUI
 
@@ -11,7 +11,6 @@ public struct HomeView: View {
     public var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 20) {
-                headerRow
                 filterChipsRow
 
                 if app.isLoadingHome && app.homeFeed == nil {
@@ -41,71 +40,53 @@ public struct HomeView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
-            .padding(.bottom, 165) // clearance for floating miniplayer + tab bar
+            .padding(.bottom, bottomPadding)
         }
         .background(theme.background.ignoresSafeArea())
+        .navigationTitle(app.homeFeed?.greeting ?? "Home")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { app.showSettings = true } label: {
+                    if let avatar = app.profile?.avatarURL, let url = URL(string: avatar) {
+                        AsyncImage(url: url) { img in
+                            img.resizable().aspectRatio(contentMode: .fill)
+                        } placeholder: {
+                            Image(systemName: "person.crop.circle")
+                        }
+                        .frame(width: 30, height: 30)
+                        .clipShape(Circle())
+                    } else {
+                        Image(systemName: "gearshape")
+                    }
+                }
+            }
+        }
         .refreshable {
             await app.loadHome(facet: app.selectedHomeFacet)
         }
-        .toolbar(.hidden, for: .navigationBar)
     }
 
-    private var headerRow: some View {
-        HStack {
-            if theme.lookMode == .immersive {
-                Text(app.homeFeed?.greeting ?? "Welcome")
-                    .font(.system(size: 28, weight: .bold))
-                    .foregroundStyle(theme.text)
-                Spacer()
-                profileMenuButton
-            } else {
-                profileMenuButton
-                Text(app.homeFeed?.greeting ?? "Home")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(theme.text)
-                Spacer()
-                Button { app.showSettings = true } label: {
-                    Image(systemName: "gearshape")
-                        .font(.title3)
-                        .foregroundStyle(theme.text)
-                }
-            }
-        }
-    }
-
-    private var profileMenuButton: some View {
-        Button { app.showSettings = true } label: {
-            if let avatar = app.profile?.avatarURL, let url = URL(string: avatar) {
-                AsyncImage(url: url) { img in
-                    img.resizable().aspectRatio(contentMode: .fill)
-                } placeholder: {
-                    Circle().fill(theme.surface)
-                }
-                .frame(width: 34, height: 34)
-                .clipShape(Circle())
-            } else {
-                ZStack {
-                    Circle().fill(theme.surface)
-                    Text(String((app.profile?.displayName.first ?? "R")).uppercased())
-                        .font(.subheadline.bold())
-                        .foregroundStyle(theme.text)
-                }
-                .frame(width: 34, height: 34)
-            }
-        }
+    private var bottomPadding: CGFloat {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return 24 }
+        #endif
+        return 84
     }
 
     private var filterChipsRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                chipButton(label: "All", facet: "")
-                if let chips = app.homeFeed?.chips, !chips.isEmpty {
-                    ForEach(chips) { chip in
-                        chipButton(label: chip.label, facet: chip.id)
+            ReveraGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    chipButton(label: "All", facet: "")
+                    if let chips = app.homeFeed?.chips, !chips.isEmpty {
+                        ForEach(chips) { chip in
+                            chipButton(label: chip.label, facet: chip.id)
+                        }
+                    } else {
+                        chipButton(label: "Music", facet: "music-chip")
+                        chipButton(label: "Podcasts", facet: "podcasts-chip")
                     }
-                } else {
-                    chipButton(label: "Music", facet: "music-chip")
-                    chipButton(label: "Podcasts", facet: "podcasts-chip")
                 }
             }
         }
@@ -113,7 +94,6 @@ public struct HomeView: View {
 
     private func chipButton(label: String, facet: String) -> some View {
         let selected = app.selectedHomeFacet == facet
-        let activeFill = theme.lookMode == .immersive ? Color.white : theme.accent
         return Button {
             Task { await app.loadHome(facet: facet) }
         } label: {
@@ -122,9 +102,10 @@ public struct HomeView: View {
                 .foregroundStyle(selected ? .black : theme.text)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
-                .background(selected ? activeFill : theme.surface)
-                .clipShape(Capsule())
+                .background(selected ? (theme.lookMode == .immersive ? Color.white : theme.accent) : Color.clear, in: Capsule())
+                .modifier(UnselectedGlassModifier(isSelected: selected))
         }
+        .buttonStyle(.plain)
     }
 
     private func shortcutsGrid(_ cards: [MediaCard]) -> some View {
@@ -149,7 +130,7 @@ public struct HomeView: View {
                     }
                     .frame(height: 54)
                     .background(theme.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: theme.lookMode == .immersive ? 10 : 5, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: theme.lookMode == .immersive ? 12 : 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
@@ -181,14 +162,14 @@ public struct HomeView: View {
 
     private func immersiveCard(_ card: MediaCard) -> some View {
         ZStack(alignment: .bottomLeading) {
-            ArtworkImage(url: card.coverURL, cornerRadius: 16)
+            ArtworkImage(url: card.coverURL, cornerRadius: 18)
                 .frame(width: 210, height: 245)
             LinearGradient(
-                colors: [.clear, .black.opacity(0.25), .black.opacity(0.85)],
+                colors: [.clear, .black.opacity(0.22), .black.opacity(0.85)],
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 Text(card.title)
                     .font(.subheadline.weight(.bold))
@@ -208,13 +189,8 @@ public struct HomeView: View {
 
     private func classicCard(_ card: MediaCard) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if card.kind == .artist {
-                ArtworkImage(url: card.coverURL, cornerRadius: 76)
-                    .frame(width: 152, height: 152)
-            } else {
-                ArtworkImage(url: card.coverURL, cornerRadius: 8)
-                    .frame(width: 152, height: 152)
-            }
+            ArtworkImage(url: card.coverURL, cornerRadius: card.kind == .artist ? 76 : 10)
+                .frame(width: 152, height: 152)
             Text(card.title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(theme.text)
@@ -232,6 +208,17 @@ public struct HomeView: View {
     private func openCard(_ card: MediaCard) {
         if let dest = app.destination(for: card) {
             navPath.append(dest)
+        }
+    }
+}
+
+private struct UnselectedGlassModifier: ViewModifier {
+    let isSelected: Bool
+    func body(content: Content) -> some View {
+        if isSelected {
+            content
+        } else {
+            content.reveraGlassCapsule(interactive: true)
         }
     }
 }

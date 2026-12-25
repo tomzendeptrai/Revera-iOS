@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Native Apple .searchable() Search View (integrates automatically with iOS 26 Liquid Glass Search role tab!).
 
 import SwiftUI
 
@@ -11,68 +12,41 @@ public struct SearchView: View {
     @State private var query: String = ""
     @State private var results: SearchResults?
     @State private var isSearching: Bool = false
-    @State private var selectedScope: Int = 0 // 0 All, 1 Tracks, 2 Playlists, 3 Albums, 4 Artists
+    @State private var selectedScope: Int = 0
     @State private var searchTask: Task<Void, Never>?
 
     public var body: some View {
-        VStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Search")
-                    .font(.system(size: 28, weight: .bold))
-                    .foregroundStyle(theme.text)
-
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(theme.muted)
-                    TextField("Songs, playlists, artists, albums...", text: $query)
-                        .foregroundStyle(theme.text)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .submitLabel(.search)
-                        .onSubmit { triggerSearch(immediate: true) }
-                    if !query.isEmpty {
-                        Button {
-                            query = ""
-                            results = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(theme.muted)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-                .background(theme.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                if results != nil {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach([(0, "All"), (1, "Songs"), (2, "Playlists"), (3, "Albums"), (4, "Artists")], id: \.0) { idx, label in
-                                Button { selectedScope = idx } label: {
-                                    Text(label)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(selectedScope == idx ? .black : theme.text)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 7)
-                                        .background(selectedScope == idx ? theme.accent : theme.surface)
-                                        .clipShape(Capsule())
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-
+        Group {
             if isSearching {
-                Spacer()
-                ProgressView().tint(theme.accent)
-                Spacer()
+                VStack {
+                    Spacer()
+                    ProgressView().tint(theme.accent)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
             } else if let res = results {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 16) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            ReveraGlassGroup(spacing: 8) {
+                                HStack(spacing: 8) {
+                                    ForEach([(0, "All"), (1, "Songs"), (2, "Playlists"), (3, "Albums"), (4, "Artists")], id: \.0) { idx, label in
+                                        let active = selectedScope == idx
+                                        Button { selectedScope = idx } label: {
+                                            Text(label)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(active ? .black : theme.text)
+                                                .padding(.horizontal, 14)
+                                                .padding(.vertical, 7)
+                                                .background(active ? theme.accent : Color.clear, in: Capsule())
+                                                .modifier(ScopeGlassModifier(active: active))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
                         if (selectedScope == 0 || selectedScope == 1), !res.tracks.isEmpty {
                             sectionTitle("Songs")
                             ForEach(res.tracks.prefix(selectedScope == 0 ? 6 : 20)) { track in
@@ -88,7 +62,7 @@ public struct SearchView: View {
                                     navPath.append(DetailDestination.playlist(uri: pl.uri, title: pl.name, coverURL: pl.coverURL))
                                 } label: {
                                     HStack(spacing: 12) {
-                                        ArtworkImage(url: pl.coverURL, cornerRadius: 6).frame(width: 50, height: 50)
+                                        ArtworkImage(url: pl.coverURL, cornerRadius: 8).frame(width: 50, height: 50)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(pl.name).font(.subheadline.weight(.medium)).foregroundStyle(theme.text).lineLimit(1)
                                             Text(pl.owner ?? "Playlist").font(.caption).foregroundStyle(theme.muted).lineLimit(1)
@@ -106,7 +80,7 @@ public struct SearchView: View {
                                     navPath.append(DetailDestination.album(uri: al.uri, title: al.name, coverURL: al.coverURL))
                                 } label: {
                                     HStack(spacing: 12) {
-                                        ArtworkImage(url: al.coverURL, cornerRadius: 6).frame(width: 50, height: 50)
+                                        ArtworkImage(url: al.coverURL, cornerRadius: 8).frame(width: 50, height: 50)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(al.name).font(.subheadline.weight(.medium)).foregroundStyle(theme.text).lineLimit(1)
                                             Text(al.artistDisplay).font(.caption).foregroundStyle(theme.muted).lineLimit(1)
@@ -134,24 +108,36 @@ public struct SearchView: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 165)
+                    .padding(.top, 8)
+                    .padding(.bottom, bottomPadding)
                 }
             } else {
-                Spacer()
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
+                    Spacer()
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 36))
+                        .font(.system(size: 38))
                         .foregroundStyle(theme.muted.opacity(0.6))
                     Text("Search Spotify catalog")
                         .font(.subheadline)
                         .foregroundStyle(theme.muted)
+                    Spacer()
                 }
-                Spacer()
+                .frame(maxWidth: .infinity)
             }
         }
         .background(theme.background.ignoresSafeArea())
+        .navigationTitle("Search")
+        .navigationBarTitleDisplayMode(.large)
+        .searchable(text: $query, prompt: "Songs, playlists, artists, albums")
+        .onSubmit(of: .search) { triggerSearch(immediate: true) }
         .onChange(of: query) { _ in triggerSearch(immediate: false) }
-        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private var bottomPadding: CGFloat {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return 24 }
+        #endif
+        return 84
     }
 
     private func sectionTitle(_ title: String) -> some View {
@@ -174,5 +160,13 @@ public struct SearchView: View {
             }
             isSearching = false
         }
+    }
+}
+
+private struct ScopeGlassModifier: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        if active { content }
+        else { content.reveraGlassCapsule(interactive: true) }
     }
 }

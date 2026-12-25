@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Full-screen synced word-by-word karaoke lyrics & Revera 10-source switcher.
+// Full-screen synced word-by-word karaoke lyrics with native Liquid Glass controls & 9-source switcher.
 
 import SwiftUI
 
@@ -41,8 +41,9 @@ public struct LyricsView: View {
                             .font(.headline)
                             .foregroundStyle(.white)
                         Button("Try another source") { showSourcePicker = true }
-                            .buttonStyle(.borderedProminent)
-                            .tint(theme.accent)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .reveraGlassCapsule()
                     }
                     Spacer()
                 }
@@ -55,6 +56,7 @@ public struct LyricsView: View {
         }
         .sheet(isPresented: $showSourcePicker) {
             sourcePickerSheet
+                .reveraSheetMaterial()
         }
     }
 
@@ -68,7 +70,7 @@ public struct LyricsView: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             if let track = player.currentTrack {
-                ArtworkImage(url: track.coverURL, cornerRadius: 6).frame(width: 42, height: 42)
+                ArtworkImage(url: track.coverURL, cornerRadius: 8).frame(width: 42, height: 42)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.name).font(.subheadline.weight(.bold)).foregroundStyle(.white).lineLimit(1)
                     Text(lyrics?.provider ?? track.artistDisplay)
@@ -78,19 +80,27 @@ public struct LyricsView: View {
                 }
             }
             Spacer()
-            Button { showSourcePicker = true } label: {
-                Text("Source")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.18))
-                    .clipShape(Capsule())
-            }
-            Button { dismiss() } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.white.opacity(0.75))
+            ReveraGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button { showSourcePicker = true } label: {
+                        Text("Source")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .reveraGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .reveraGlassCircle(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .padding(.horizontal, 18)
@@ -158,7 +168,6 @@ public struct LyricsView: View {
     @ViewBuilder
     private func lineTextView(line: LyricLine, isActive: Bool, isPast: Bool, nowMs: Int64) -> some View {
         if isActive, let words = line.words, !words.isEmpty {
-            // Word-by-word karaoke sweep highlighting.
             words.reduce(Text("")) { acc, word in
                 let sung = nowMs >= word.startMs
                 let piece = Text(word.text)
@@ -185,17 +194,34 @@ public struct LyricsView: View {
     }
 
     private var bottomControls: some View {
-        HStack(spacing: 36) {
-            Button { player.previous() } label: {
-                Image(systemName: "backward.fill").font(.title2).foregroundStyle(.white)
-            }
-            Button { player.togglePlayPause() } label: {
-                Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 52))
-                    .foregroundStyle(.white)
-            }
-            Button { player.next() } label: {
-                Image(systemName: "forward.fill").font(.title2).foregroundStyle(.white)
+        ReveraGlassGroup(spacing: 24) {
+            HStack(spacing: 30) {
+                Button { player.previous() } label: {
+                    Image(systemName: "backward.fill")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .reveraGlassCircle(interactive: true)
+                }
+                .buttonStyle(.plain)
+
+                Button { player.togglePlayPause() } label: {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.title2)
+                        .foregroundStyle(.white)
+                        .frame(width: 56, height: 56)
+                        .reveraGlassCircle(interactive: true)
+                }
+                .buttonStyle(.plain)
+
+                Button { player.next() } label: {
+                    Image(systemName: "forward.fill")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .reveraGlassCircle(interactive: true)
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(.vertical, 16)
@@ -227,7 +253,6 @@ public struct LyricsView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(theme.background)
             .navigationTitle("Lyrics Sources")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

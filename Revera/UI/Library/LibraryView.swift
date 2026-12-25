@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Native Apple NavigationStack + Liquid Glass Library View.
 
 import SwiftUI
 
@@ -19,48 +20,33 @@ public struct LibraryView: View {
     public var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("Your Library")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(theme.text)
-                    Spacer()
-                    Button { app.showExtensions = true } label: {
-                        Image(systemName: "puzzlepiece.extension")
-                            .font(.title3)
-                            .foregroundStyle(theme.text)
-                    }
-                    Button { app.showSettings = true } label: {
-                        Image(systemName: "gearshape")
-                            .font(.title3)
-                            .foregroundStyle(theme.text)
-                    }
-                }
-
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(filters, id: \.label) { f in
-                            let active = selectedFilter == f.id
-                            Button {
-                                selectedFilter = f.id
-                                Task { await app.loadLibrary(filter: f.id) }
-                            } label: {
-                                Text(f.label)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(active ? .black : theme.text)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .background(active ? (theme.lookMode == .immersive ? Color.white : theme.accent) : theme.surface)
-                                    .clipShape(Capsule())
+                    ReveraGlassGroup(spacing: 8) {
+                        HStack(spacing: 8) {
+                            ForEach(filters, id: \.label) { f in
+                                let active = selectedFilter == f.id
+                                Button {
+                                    selectedFilter = f.id
+                                    Task { await app.loadLibrary(filter: f.id) }
+                                } label: {
+                                    Text(f.label)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(active ? .black : theme.text)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(active ? (theme.lookMode == .immersive ? Color.white : theme.accent) : Color.clear, in: Capsule())
+                                        .modifier(FilterGlassModifier(active: active))
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
                 }
 
-                // Always show Liked Songs shortcut at top when filter is All or Playlists.
                 if selectedFilter == nil || selectedFilter == "Playlists" {
                     Button { navPath.append(DetailDestination.likedSongs) } label: {
                         HStack(spacing: 12) {
-                            LikedSongsTileArt(cornerRadius: 8)
+                            LikedSongsTileArt(cornerRadius: 10)
                                 .frame(width: 58, height: 58)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("Liked Songs")
@@ -71,12 +57,25 @@ public struct LibraryView: View {
                                     .foregroundStyle(theme.muted)
                             }
                             Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(theme.muted.opacity(0.6))
                         }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
 
-                if app.isLoadingLibrary && app.libraryItems.isEmpty {
+                if let err = app.libraryError, app.libraryItems.isEmpty {
+                    VStack(spacing: 10) {
+                        Text(err).font(.caption).foregroundStyle(theme.muted).multilineTextAlignment(.center)
+                        Button("Retry") { Task { await app.loadLibrary(filter: selectedFilter) } }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.accent)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 30)
+                } else if app.isLoadingLibrary && app.libraryItems.isEmpty {
                     HStack { Spacer(); ProgressView().tint(theme.accent); Spacer() }
                         .padding(.vertical, 40)
                 } else {
@@ -88,7 +87,7 @@ public struct LibraryView: View {
                                 HStack(spacing: 12) {
                                     ArtworkImage(
                                         url: item.coverURL,
-                                        cornerRadius: item.kind == .artist ? 29 : 8,
+                                        cornerRadius: item.kind == .artist ? 29 : 10,
                                         fallbackIcon: item.kind == .artist ? "person.fill" : "music.note.list"
                                     )
                                     .frame(width: 58, height: 58)
@@ -113,11 +112,26 @@ public struct LibraryView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
-            .padding(.bottom, 165)
+            .padding(.bottom, bottomPadding)
         }
         .background(theme.background.ignoresSafeArea())
+        .navigationTitle("Library")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { app.showSettings = true } label: {
+                    Image(systemName: "gearshape")
+                }
+            }
+        }
         .refreshable { await app.loadLibrary(filter: selectedFilter) }
-        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private var bottomPadding: CGFloat {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return 24 }
+        #endif
+        return 84
     }
 
     private func subtitleText(for item: LibraryItem) -> String {
@@ -125,5 +139,13 @@ public struct LibraryView: View {
         if let sub = item.subtitle, !sub.isEmpty { return "\(kindLabel) · \(sub)" }
         if let c = item.count { return "\(kindLabel) · \(c) items" }
         return kindLabel
+    }
+}
+
+private struct FilterGlassModifier: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        if active { content }
+        else { content.reveraGlassCapsule(interactive: true) }
     }
 }

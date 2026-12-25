@@ -18,17 +18,18 @@ public struct PlaylistDetailView: View {
     @State private var totalCount: Int = 0
     @State private var isLoading: Bool = true
     @State private var isLoadingMore: Bool = false
+    @State private var loadError: String?
 
     public var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(spacing: 14) {
                     if isLikedSongs {
-                        LikedSongsTileArt(cornerRadius: 12)
+                        LikedSongsTileArt(cornerRadius: 16)
                             .frame(width: 210, height: 210)
                             .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
                     } else {
-                        ArtworkImage(url: playlist?.coverURL ?? initialCover, cornerRadius: 12)
+                        ArtworkImage(url: playlist?.coverURL ?? initialCover, cornerRadius: 16)
                             .frame(width: 210, height: 210)
                             .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
                     }
@@ -43,43 +44,55 @@ public struct PlaylistDetailView: View {
                                 .foregroundStyle(theme.muted)
                                 .lineLimit(2)
                         }
-                        HStack {
-                            Text("\(playlist?.owner ?? (isLikedSongs ? "Your Library" : "Playlist")) · \(max(totalCount, tracks.count)) songs")
-                                .font(.caption)
-                                .foregroundStyle(theme.muted)
-                            Spacer()
-                        }
+                        Text("\(playlist?.owner ?? (isLikedSongs ? "Your Library" : "Playlist")) · \(max(totalCount, tracks.count)) songs")
+                            .font(.caption)
+                            .foregroundStyle(theme.muted)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    HStack(spacing: 16) {
-                        Spacer()
-                        Button {
-                            guard let first = tracks.randomElement() else { return }
-                            player.shuffle = true
-                            player.play(track: first, inQueue: tracks, contextName: playlist?.name ?? initialTitle)
-                        } label: {
-                            Image(systemName: "shuffle")
-                                .font(.title3)
-                                .foregroundStyle(player.shuffle ? theme.accent : theme.muted)
-                                .frame(width: 44, height: 44)
-                        }
-                        Button {
-                            guard let first = tracks.first else { return }
-                            player.shuffle = false
-                            player.play(track: first, inQueue: tracks, contextName: playlist?.name ?? initialTitle)
-                        } label: {
-                            Image(systemName: "play.fill")
-                                .font(.title3)
-                                .foregroundStyle(.black)
-                                .frame(width: 52, height: 52)
-                                .background(theme.accent)
-                                .clipShape(Circle())
+                    ReveraGlassGroup(spacing: 12) {
+                        HStack(spacing: 12) {
+                            Button {
+                                guard let first = tracks.first else { return }
+                                player.shuffle = false
+                                player.play(track: first, inQueue: tracks, contextName: playlist?.name ?? initialTitle)
+                            } label: {
+                                Label("Play", systemImage: "play.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.black)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .background(theme.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                guard let first = tracks.randomElement() else { return }
+                                player.shuffle = true
+                                player.play(track: first, inQueue: tracks, contextName: playlist?.name ?? initialTitle)
+                            } label: {
+                                Label("Shuffle", systemImage: "shuffle")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .reveraGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
 
-                if isLoading && tracks.isEmpty {
+                if let err = loadError, tracks.isEmpty {
+                    VStack(spacing: 10) {
+                        Text(err).font(.caption).foregroundStyle(theme.muted).multilineTextAlignment(.center)
+                        Button("Retry") { Task { await loadInitial() } }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.accent)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 32)
+                } else if isLoading && tracks.isEmpty {
                     HStack { Spacer(); ProgressView().tint(theme.accent); Spacer() }
                         .padding(.vertical, 36)
                 } else {
@@ -101,28 +114,38 @@ public struct PlaylistDetailView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 165)
+            .padding(.top, 8)
+            .padding(.bottom, bottomPadding)
         }
         .background(theme.background.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
         .task { await loadInitial() }
     }
 
+    private var bottomPadding: CGFloat {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return 24 }
+        #endif
+        return 84
+    }
+
     private func loadInitial() async {
         isLoading = true
-        if isLikedSongs {
-            if let page = try? await app.spotify.likedTracks(offset: 0, limit: 50) {
+        loadError = nil
+        do {
+            if isLikedSongs {
+                let page = try await app.spotify.likedTracks(offset: 0, limit: 50)
                 tracks = page.tracks
                 totalCount = page.total
+            } else {
+                async let meta = try? app.spotify.playlist(uri: playlistUri)
+                let items = try await app.spotify.playlistTracks(uri: playlistUri, offset: 0, limit: 100)
+                playlist = await meta
+                tracks = items.tracks
+                totalCount = items.total
             }
-        } else {
-            async let meta = try? app.spotify.playlist(uri: playlistUri)
-            async let items = try? app.spotify.playlistTracks(uri: playlistUri, offset: 0, limit: 100)
-            playlist = await meta
-            if let p = await items {
-                tracks = p.tracks
-                totalCount = p.total
-            }
+        } catch {
+            loadError = error.localizedDescription
         }
         isLoading = false
     }
@@ -155,12 +178,13 @@ public struct AlbumDetailView: View {
     @State private var album: Album?
     @State private var tracks: [Track] = []
     @State private var isLoading: Bool = true
+    @State private var loadError: String?
 
     public var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(spacing: 14) {
-                    ArtworkImage(url: album?.coverURL ?? initialCover, cornerRadius: 12)
+                    ArtworkImage(url: album?.coverURL ?? initialCover, cornerRadius: 16)
                         .frame(width: 220, height: 220)
                         .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
                     VStack(alignment: .leading, spacing: 4) {
@@ -173,23 +197,47 @@ public struct AlbumDetailView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    HStack {
-                        Spacer()
-                        Button {
-                            guard let first = tracks.first else { return }
-                            player.play(track: first, inQueue: tracks, contextName: album?.name ?? initialTitle)
-                        } label: {
-                            Image(systemName: "play.fill")
-                                .font(.title3)
-                                .foregroundStyle(.black)
-                                .frame(width: 52, height: 52)
-                                .background(theme.accent)
-                                .clipShape(Circle())
+                    ReveraGlassGroup(spacing: 12) {
+                        HStack(spacing: 12) {
+                            Button {
+                                guard let first = tracks.first else { return }
+                                player.shuffle = false
+                                player.play(track: first, inQueue: tracks, contextName: album?.name ?? initialTitle)
+                            } label: {
+                                Label("Play", systemImage: "play.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.black)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .background(theme.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                guard let first = tracks.randomElement() else { return }
+                                player.shuffle = true
+                                player.play(track: first, inQueue: tracks, contextName: album?.name ?? initialTitle)
+                            } label: {
+                                Label("Shuffle", systemImage: "shuffle")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .reveraGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
 
-                if isLoading && tracks.isEmpty {
+                if let err = loadError, tracks.isEmpty {
+                    VStack(spacing: 10) {
+                        Text(err).font(.caption).foregroundStyle(theme.muted)
+                        Button("Retry") { Task { await loadAlbum() } }.buttonStyle(.borderedProminent).tint(theme.accent)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 32)
+                } else if isLoading && tracks.isEmpty {
                     HStack { Spacer(); ProgressView().tint(theme.accent); Spacer() }.padding(.vertical, 36)
                 } else {
                     LazyVStack(spacing: 12) {
@@ -202,18 +250,32 @@ public struct AlbumDetailView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 165)
+            .padding(.top, 8)
+            .padding(.bottom, bottomPadding)
         }
         .background(theme.background.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            isLoading = true
-            if let res = try? await app.spotify.albumDetails(uri: albumUri) {
-                album = res.album
-                tracks = res.tracks
-            }
-            isLoading = false
+        .task { await loadAlbum() }
+    }
+
+    private var bottomPadding: CGFloat {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return 24 }
+        #endif
+        return 84
+    }
+
+    private func loadAlbum() async {
+        isLoading = true
+        loadError = nil
+        do {
+            let res = try await app.spotify.albumDetails(uri: albumUri)
+            album = res.album
+            tracks = res.tracks
+        } catch {
+            loadError = error.localizedDescription
         }
+        isLoading = false
     }
 }
 
@@ -240,7 +302,7 @@ public struct ArtistDetailView: View {
                     LinearGradient(colors: [.clear, theme.background.opacity(0.85), theme.background], startPoint: .top, endPoint: .bottom)
                     VStack(alignment: .leading, spacing: 6) {
                         Text(data?.artist.name ?? initialName)
-                            .font(.system(size: 36, weight: .heavy))
+                            .font(.system(size: 34, weight: .heavy))
                             .foregroundStyle(.white)
                         if let listeners = data?.artist.monthlyListeners {
                             Text("\(Self.formatCount(listeners)) monthly listeners")
@@ -261,8 +323,7 @@ public struct ArtistDetailView: View {
                             .font(.title3)
                             .foregroundStyle(.black)
                             .frame(width: 52, height: 52)
-                            .background(theme.accent)
-                            .clipShape(Circle())
+                            .background(theme.accent, in: Circle())
                     }
                 }
                 .padding(.horizontal, 16)
@@ -300,7 +361,7 @@ public struct ArtistDetailView: View {
                                         navPath.append(DetailDestination.album(uri: album.uri, title: album.name, coverURL: album.coverURL))
                                     } label: {
                                         VStack(alignment: .leading, spacing: 6) {
-                                            ArtworkImage(url: album.coverURL, cornerRadius: 8).frame(width: 140, height: 140)
+                                            ArtworkImage(url: album.coverURL, cornerRadius: 10).frame(width: 140, height: 140)
                                             Text(album.name).font(.caption.weight(.semibold)).foregroundStyle(theme.text).lineLimit(1)
                                             Text(album.releaseDate?.prefix(4).description ?? album.type).font(.caption2).foregroundStyle(theme.muted)
                                         }
@@ -314,15 +375,22 @@ public struct ArtistDetailView: View {
                     }
                 }
             }
-            .padding(.bottom, 165)
+            .padding(.bottom, bottomPadding)
         }
         .background(theme.background.ignoresSafeArea())
-        .ignoresSafeArea(edges: .top)
+        .navigationBarTitleDisplayMode(.inline)
         .task {
             isLoading = true
             data = try? await app.spotify.artistPage(uri: artistUri)
             isLoading = false
         }
+    }
+
+    private var bottomPadding: CGFloat {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return 24 }
+        #endif
+        return 84
     }
 
     private static func formatCount(_ n: Int64) -> String {

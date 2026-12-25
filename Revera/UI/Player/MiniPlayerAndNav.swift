@@ -1,200 +1,277 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Exact match for Revera's Immersive floating glass chrome (immersive-home.jpg) and Classic tab bar + miniplayer (home.jpg).
+// 100% Native Apple TabView shell:
+// - On iOS 26+: Real Liquid Glass TabView + Tab(role: .search) + .tabBarMinimizeBehavior(.onScrollDown) + .tabViewBottomAccessory (Apple Music style!).
+// - On iOS 16-18: Native Apple TabView with .ultraThinMaterial tab bar + floating glass mini-player above the system bar.
 
 import SwiftUI
 
-public struct BottomChromeOverlay: View {
+public struct NativeTabShellView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var theme: ThemeManager
     @EnvironmentObject var player: AudioPlayerEngine
 
+    @State private var homePath = NavigationPath()
+    @State private var libraryPath = NavigationPath()
+    @State private var searchPath = NavigationPath()
+
+    public init() {}
+
     public var body: some View {
-        VStack(spacing: theme.lookMode == .immersive ? 10 : 0) {
-            if let track = player.currentTrack {
-                if theme.lookMode == .immersive {
-                    immersiveMiniPlayer(track)
-                } else {
-                    classicMiniPlayer(track)
-                }
-            }
-            if theme.lookMode == .immersive {
-                immersiveTabBar
-            } else {
-                classicTabBar
-            }
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            liquidGlassTabView
+        } else {
+            legacyNativeTabView
         }
+        #else
+        legacyNativeTabView
+        #endif
     }
 
-    // MARK: - Immersive Chrome (matches immersive-home.jpg)
+    // MARK: - iOS 26+ Authentic Apple Liquid Glass TabView
 
-    private func immersiveMiniPlayer(_ track: Track) -> some View {
-        HStack(spacing: 12) {
-            ArtworkImage(url: track.coverURL, cornerRadius: 8)
-                .frame(width: 44, height: 44)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(track.name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                HStack(spacing: 4) {
-                    Text(track.artistDisplay)
-                    if let p = player.activeStream?.providerName, player.activeStream?.providerId != nil {
-                        Text("· \(p)")
-                    }
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private var liquidGlassTabView: some View {
+        TabView(selection: $app.selectedTab) {
+            Tab("Home", systemImage: "house.fill", value: AppTab.home) {
+                NavigationStack(path: $homePath) {
+                    HomeView(navPath: $homePath)
+                        .reveraDestinations(navPath: $homePath)
                 }
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.75))
-                .lineLimit(1)
             }
-            Spacer()
-            if player.isLoading {
-                ProgressView().tint(.white).padding(.trailing, 8)
-            } else {
-                Button { player.togglePlayPause() } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3)
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
+
+            Tab("Library", systemImage: "square.stack.fill", value: AppTab.library) {
+                NavigationStack(path: $libraryPath) {
+                    LibraryView(navPath: $libraryPath)
+                        .reveraDestinations(navPath: $libraryPath)
                 }
-                Button { player.next() } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.body)
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
+            }
+
+            Tab("Search", systemImage: "magnifyingglass", value: AppTab.search, role: .search) {
+                NavigationStack(path: $searchPath) {
+                    SearchView(navPath: $searchPath)
+                        .reveraDestinations(navPath: $searchPath)
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
-        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.7))
-        .clipShape(Capsule())
-        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
-        .padding(.horizontal, 16)
-        .onTapGesture { app.showFullPlayer = true }
-    }
-
-    private var immersiveTabBar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 0) {
-                immersiveTabPill(tab: .home, icon: "house.fill", label: "Home")
-                immersiveTabPill(tab: .library, icon: "square.stack.fill", label: "Library")
-            }
-            .padding(4)
-            .background(.ultraThinMaterial)
-            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.7))
-            .clipShape(Capsule())
-            .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
-
-            Button { app.selectedTab = .search } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(app.selectedTab == .search ? theme.accent : .white)
-                    .frame(width: 58, height: 58)
-                    .background(.ultraThinMaterial)
-                    .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.7))
-                    .clipShape(Circle())
-                    .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.bottom, 6)
-    }
-
-    private func immersiveTabPill(tab: AppTab, icon: String, label: String) -> some View {
-        let active = app.selectedTab == tab
-        return Button { app.selectedTab = tab } label: {
-            VStack(spacing: 3) {
-                Image(systemName: icon).font(.system(size: 18))
-                Text(label).font(.caption2.weight(.medium))
-            }
-            .foregroundStyle(active ? theme.accent : .white.opacity(0.72))
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(active ? Color.white.opacity(0.12) : Color.clear)
-            .clipShape(Capsule())
+        .tabBarMinimizeBehavior(.onScrollDown)
+        .tabViewBottomAccessory {
+            LiquidGlassMiniPlayerAccessory()
         }
     }
+    #endif
 
-    // MARK: - Classic Chrome (matches home.jpg)
+    // MARK: - iOS 16–18 Native Apple TabView + Material Mini-Player
 
-    private func classicMiniPlayer(_ track: Track) -> some View {
-        VStack(spacing: 0) {
+    private var legacyNativeTabView: some View {
+        ZStack(alignment: .bottom) {
+            TabView(selection: $app.selectedTab) {
+                NavigationStack(path: $homePath) {
+                    HomeView(navPath: $homePath)
+                        .reveraDestinations(navPath: $homePath)
+                }
+                .tabItem { Label("Home", systemImage: "house.fill") }
+                .tag(AppTab.home)
+                .toolbarBackground(.ultraThinMaterial, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
+
+                NavigationStack(path: $libraryPath) {
+                    LibraryView(navPath: $libraryPath)
+                        .reveraDestinations(navPath: $libraryPath)
+                }
+                .tabItem { Label("Library", systemImage: "square.stack.fill") }
+                .tag(AppTab.library)
+                .toolbarBackground(.ultraThinMaterial, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
+
+                NavigationStack(path: $searchPath) {
+                    SearchView(navPath: $searchPath)
+                        .reveraDestinations(navPath: $searchPath)
+                }
+                .tabItem { Label("Search", systemImage: "magnifyingglass") }
+                .tag(AppTab.search)
+                .toolbarBackground(.ultraThinMaterial, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
+            }
+
+            if player.currentTrack != nil {
+                LegacyFloatingMiniPlayer()
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 56)
+            }
+        }
+    }
+}
+
+// MARK: - iOS 26 Native tabViewBottomAccessory Mini-Player (adapts to .inline vs .expanded!)
+
+#if compiler(>=6.2)
+@available(iOS 26.0, *)
+struct LiquidGlassMiniPlayerAccessory: View {
+    @EnvironmentObject var app: AppState
+    @EnvironmentObject var player: AudioPlayerEngine
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+
+    var body: some View {
+        if let track = player.currentTrack {
             HStack(spacing: 10) {
-                ArtworkImage(url: track.coverURL, cornerRadius: 5)
-                    .frame(width: 42, height: 42)
-                VStack(alignment: .leading, spacing: 2) {
+                ArtworkImage(url: track.coverURL, cornerRadius: 8)
+                    .frame(width: placement == .inline ? 30 : 38, height: placement == .inline ? 30 : 38)
+
+                VStack(alignment: .leading, spacing: 1) {
                     Text(track.name)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text(track.artistDisplay)
+                    if placement != .inline {
+                        HStack(spacing: 4) {
+                            Text(track.artistDisplay)
+                            if let stream = player.activeStream, stream.isLossless {
+                                Text("· FLAC")
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if player.isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .padding(.trailing, 4)
+                } else {
+                    Button { player.togglePlayPause() } label: {
+                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+
+                    if placement != .inline {
+                        Button { player.next() } label: {
+                            Image(systemName: "forward.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 30, height: 32)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .contentShape(Rectangle())
+            .onTapGesture { app.showFullPlayer = true }
+        } else {
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(.quaternary)
+                    .frame(width: placement == .inline ? 28 : 34, height: placement == .inline ? 28 : 34)
+                    .overlay(
+                        Image(systemName: "music.note")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    )
+                Text("Not Playing")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "play.fill")
+                    .font(.body)
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 32, height: 32)
+            }
+            .padding(.horizontal, 12)
+        }
+    }
+}
+#endif
+
+// MARK: - iOS 16–18 Floating Glass Mini-Player
+
+struct LegacyFloatingMiniPlayer: View {
+    @EnvironmentObject var app: AppState
+    @EnvironmentObject var theme: ThemeManager
+    @EnvironmentObject var player: AudioPlayerEngine
+
+    var body: some View {
+        if let track = player.currentTrack {
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    ArtworkImage(url: track.coverURL, cornerRadius: 8)
+                        .frame(width: 42, height: 42)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text(track.artistDisplay)
+                            if let stream = player.activeStream, stream.isLossless {
+                                Text("· FLAC")
+                                    .foregroundStyle(theme.accent)
+                            }
+                        }
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.75))
                         .lineLimit(1)
-                }
-                Spacer()
-                Button { player.toggleLikeCurrentTrack() } label: {
-                    Image(systemName: player.isCurrentTrackLiked ? "checkmark.circle.fill" : "plus.circle")
-                        .font(.title3)
-                        .foregroundStyle(player.isCurrentTrackLiked ? theme.accent : .white)
-                }
-                Button { player.togglePlayPause() } label: {
+                    }
+                    Spacer()
                     if player.isLoading {
-                        ProgressView().tint(.white)
+                        ProgressView().tint(.white).padding(.trailing, 6)
                     } else {
-                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title3)
-                            .foregroundStyle(.white)
+                        Button { player.togglePlayPause() } label: {
+                            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.title3)
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                        }
+                        Button { player.next() } label: {
+                            Image(systemName: "forward.fill")
+                                .font(.body)
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 34)
+                        }
                     }
                 }
-                .frame(width: 34, height: 34)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
 
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Color.white.opacity(0.18)
-                    Color.white.frame(width: geo.size.width * min(1, max(0, player.duration > 0 ? player.currentTime / player.duration : 0)))
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Color.white.opacity(0.14)
+                        Color.white.frame(width: geo.size.width * min(1, max(0, player.duration > 0 ? player.currentTime / player.duration : 0)))
+                    }
                 }
+                .frame(height: 2)
+                .padding(.horizontal, 14)
             }
-            .frame(height: 2)
+            .reveraGlassCapsule(interactive: true)
+            .shadow(color: .black.opacity(0.35), radius: 12, y: 5)
+            .onTapGesture { app.showFullPlayer = true }
         }
-        .background(Color(hex: "#1F4232"))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .padding(.horizontal, 8)
-        .padding(.bottom, 6)
-        .onTapGesture { app.showFullPlayer = true }
     }
+}
 
-    private var classicTabBar: some View {
-        HStack {
-            classicTabButton(tab: .home, icon: "house.fill", label: "Home")
-            classicTabButton(tab: .search, icon: "magnifyingglass", label: "Search")
-            classicTabButton(tab: .library, icon: "books.vertical.fill", label: "Your Library")
-        }
-        .padding(.top, 10)
-        .padding(.bottom, 4)
-        .background(
-            LinearGradient(
-                colors: [theme.background.opacity(0.92), theme.background],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea(edges: .bottom)
-        )
-    }
+// MARK: - Shared Navigation Destinations
 
-    private func classicTabButton(tab: AppTab, icon: String, label: String) -> some View {
-        let active = app.selectedTab == tab
-        return Button { app.selectedTab = tab } label: {
-            VStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 20))
-                Text(label).font(.caption2)
+extension View {
+    func reveraDestinations(navPath: Binding<NavigationPath>) -> some View {
+        self.navigationDestination(for: DetailDestination.self) { dest in
+            switch dest {
+            case .playlist(let uri, let title, let cover):
+                PlaylistDetailView(playlistUri: uri, initialTitle: title, initialCover: cover, isLikedSongs: false, navPath: navPath)
+            case .likedSongs:
+                PlaylistDetailView(playlistUri: "spotify:liked", initialTitle: "Liked Songs", initialCover: nil, isLikedSongs: true, navPath: navPath)
+            case .album(let uri, let title, let cover):
+                AlbumDetailView(albumUri: uri, initialTitle: title, initialCover: cover, navPath: navPath)
+            case .artist(let uri, let name, let img):
+                ArtistDetailView(artistUri: uri, initialName: name, initialImage: img, navPath: navPath)
             }
-            .foregroundStyle(active ? .white : theme.muted)
-            .frame(maxWidth: .infinity)
         }
     }
 }

@@ -2,6 +2,7 @@
 // Exact Swift port of Revera's LyricsApi.kt parsers (TTML, YRC, KRC, LRC, LyricsPlus, alignTo, matching).
 
 import Foundation
+import Compression
 
 public enum LyricsParsers {
     private static let krcKey: [UInt8] = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105]
@@ -143,8 +144,30 @@ public enum LyricsParsers {
         for i in 0..<(raw.count - 4) {
             xored[i] = raw[i + 4] ^ krcKey[i % krcKey.count]
         }
-        guard let inflated = try? ZipExtractor.inflateZlib(xored) else { return nil }
+        guard let inflated = inflateZlib(xored) else { return nil }
         return String(data: inflated, encoding: .utf8)
+    }
+
+    private static func inflateZlib(_ zlibData: Data) -> Data? {
+        guard zlibData.count > 6 else { return nil }
+        let rawDeflate = zlibData.subdata(in: 2..<(zlibData.count - 4))
+        var cap = max(rawDeflate.count * 8, 16_384)
+        for _ in 0..<5 {
+            var out = Data(count: cap)
+            let decoded: Int = rawDeflate.withUnsafeBytes { srcRaw in
+                out.withUnsafeMutableBytes { dstRaw in
+                    guard let srcPtr = srcRaw.bindMemory(to: UInt8.self).baseAddress,
+                          let dstPtr = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return compression_decode_buffer(dstPtr, cap, srcPtr, rawDeflate.count, nil, COMPRESSION_ZLIB)
+                }
+            }
+            if decoded > 0 && decoded < cap {
+                out.count = decoded
+                return out
+            }
+            cap *= 2
+        }
+        return nil
     }
 
     public static func parseKrc(_ krc: String) -> [LyricLine] {

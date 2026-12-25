@@ -17,13 +17,11 @@ public actor LyricsService {
     private static let lyricsPlusOrder = "apple,lyricsplus,musixmatch-word,qq,deezer,musixmatch"
 
     private let spotify: SpotifyClient
-    private let extensions: ExtensionManager
     private let session: URLSession
     private var memoryCache: [String: Lyrics] = [:]
 
-    public init(spotify: SpotifyClient, extensions: ExtensionManager, session: URLSession = .shared) {
+    public init(spotify: SpotifyClient, session: URLSession = .shared) {
         self.spotify = spotify
-        self.extensions = extensions
         self.session = session
     }
 
@@ -46,14 +44,10 @@ public actor LyricsService {
         if geniusEnabled {
             list.append(LyricsSourceInfo(id: "genius", name: "Genius", wordSyncedCapable: false))
         }
-        let exts = await MainActor.run { extensions.lyricsExtensions }
-        for e in exts {
-            list.append(LyricsSourceInfo(id: "ext:\(e.id)", name: e.manifest.name, wordSyncedCapable: true))
-        }
         return list
     }
 
-    /// Automatic best-lyrics lookup matching Revera's wordFirst -> lineFallbacks -> extensions pipeline.
+    /// Automatic best-lyrics lookup matching Revera's wordFirst -> lineFallbacks pipeline.
     public func fetchBest(
         for track: Track,
         wordSyncFirst: Bool,
@@ -61,16 +55,6 @@ public actor LyricsService {
         geniusEnabled: Bool
     ) async -> Lyrics? {
         if let cached = memoryCache[track.uri] { return cached }
-
-        // Ask installed lyrics extensions first if any exist.
-        let activeExts = await MainActor.run { extensions.lyricsExtensions }
-        for ext in activeExts {
-            if let worker = await MainActor.run(body: { extensions.worker(for: ext.id) }),
-               let extLyrics = await worker.callLyrics(track: track) {
-                memoryCache[track.uri] = extLyrics
-                return extLyrics
-            }
-        }
 
         let asked = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let clean = LyricsParsers.cleanTitle(track.name)
@@ -136,14 +120,7 @@ public actor LyricsService {
             if let w = await fromNetEaseWords(title: clean, artist: artist, durationMs: durationMs) { found = w }
             else { found = await fromNetEaseLine(title: clean, artist: artist, durationSec: durationSec) }
         case "genius": found = await fromGenius(title: clean, artist: artist)
-        default:
-            if sourceId.hasPrefix("ext:") {
-                let extId = String(sourceId.dropFirst(4))
-                let worker = await MainActor.run { extensions.worker(for: extId) }
-                found = await worker?.callLyrics(track: track)
-            } else {
-                found = nil
-            }
+        default: found = nil
         }
         if let found { memoryCache[track.uri] = found }
         return found
