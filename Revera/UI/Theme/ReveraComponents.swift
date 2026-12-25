@@ -17,20 +17,24 @@ public struct ArtworkImage: View {
     }
 
     public var body: some View {
-        AsyncImage(url: url) { phase in
-            switch phase {
-            case .success(let image):
-                image.resizable().aspectRatio(contentMode: .fill)
-            default:
-                ZStack {
-                    Color.white.opacity(0.08)
-                    Image(systemName: fallbackIcon)
-                        .font(.system(size: 22))
-                        .foregroundStyle(.white.opacity(0.4))
+        Color.clear
+            .overlay {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        ZStack {
+                            Color.white.opacity(0.08)
+                            Image(systemName: fallbackIcon)
+                                .font(.system(size: 20))
+                                .foregroundStyle(.white.opacity(0.38))
+                        }
+                    }
                 }
             }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
 

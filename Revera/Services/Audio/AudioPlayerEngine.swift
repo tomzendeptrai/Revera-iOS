@@ -440,11 +440,23 @@ public final class AudioPlayerEngine: ObservableObject {
         let nextIdx = candidateIndex + 1
         if pendingCandidates.indices.contains(nextIdx) {
             await playCandidate(at: nextIdx, for: track, resumeAt: resumeAt)
-        } else {
-            isLoading = false
-            isPlaying = false
-            playbackError = "Không phát được \"\(track.name)\". Chạm vào thanh chất lượng để xem chi tiết."
+            return
         }
+        // If all lossless candidates failed at runtime, step down to lower-tier lossy fallback streams!
+        if !pendingCandidates.contains(where: { $0.providerId == "ytmusic" }) {
+            let (fallbacks, log) = await resolver.resolveLossyFallbacks(track: track)
+            guard currentTrack?.uri == track.uri else { return }
+            lastAttempts.append(log)
+            if !fallbacks.isEmpty {
+                let startIdx = pendingCandidates.count
+                pendingCandidates.append(contentsOf: fallbacks)
+                await playCandidate(at: startIdx, for: track, resumeAt: resumeAt)
+                return
+            }
+        }
+        isLoading = false
+        isPlaying = false
+        playbackError = "Không phát được \"\(track.name)\". Chạm vào thanh chất lượng để xem chi tiết."
     }
 
     private func buildPlayerItem(for desc: AudioStreamDescriptor, trackId: String) async throws -> AVPlayerItem {

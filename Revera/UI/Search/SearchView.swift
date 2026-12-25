@@ -27,6 +27,8 @@ public struct SearchView: View {
             } else if let res = results {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 16) {
+                        ScrollCollapseReader()
+
                         ScrollView(.horizontal, showsIndicators: false) {
                             ReveraGlassGroup(spacing: 8) {
                                 HStack(spacing: 8) {
@@ -109,8 +111,10 @@ public struct SearchView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
-                    .padding(.bottom, bottomPadding)
+                    .padding(.bottom, 136)
                 }
+                .coordinateSpace(name: "reveraScroll")
+                .onPreferenceChange(ScrollOffsetPreferenceKey.self) { app.handleScrollOffset($0) }
             } else {
                 VStack(spacing: 10) {
                     Spacer()
@@ -131,13 +135,6 @@ public struct SearchView: View {
         .searchable(text: $query, prompt: "Songs, playlists, artists, albums")
         .onSubmit(of: .search) { triggerSearch(immediate: true) }
         .onChange(of: query) { _ in triggerSearch(immediate: false) }
-    }
-
-    private var bottomPadding: CGFloat {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) { return 24 }
-        #endif
-        return 84
     }
 
     private func sectionTitle(_ title: String) -> some View {

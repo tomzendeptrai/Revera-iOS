@@ -20,6 +20,8 @@ public struct LibraryView: View {
     public var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
+                ScrollCollapseReader()
+
                 ScrollView(.horizontal, showsIndicators: false) {
                     ReveraGlassGroup(spacing: 8) {
                         HStack(spacing: 8) {
@@ -112,8 +114,10 @@ public struct LibraryView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
-            .padding(.bottom, bottomPadding)
+            .padding(.bottom, 136)
         }
+        .coordinateSpace(name: "reveraScroll")
+        .onPreferenceChange(ScrollOffsetPreferenceKey.self) { app.handleScrollOffset($0) }
         .background(theme.background.ignoresSafeArea())
         .navigationTitle("Library")
         .navigationBarTitleDisplayMode(.large)
@@ -125,13 +129,6 @@ public struct LibraryView: View {
             }
         }
         .refreshable { await app.loadLibrary(filter: selectedFilter) }
-    }
-
-    private var bottomPadding: CGFloat {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) { return 24 }
-        #endif
-        return 84
     }
 
     private func subtitleText(for item: LibraryItem) -> String {

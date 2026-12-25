@@ -323,6 +323,25 @@ public struct AudioStreamDescriptor: Sendable {
         (bitDepth ?? 0) > 16 || (sampleRate ?? 0) > 48_000
     }
 
+    /// Higher score = higher audio fidelity (24-bit/192kHz FLAC > 24-bit/96kHz > 24-bit/44.1kHz > 16-bit/44.1kHz FLAC > 320kbps > HLS > adaptive AAC).
+    public var qualityRankScore: Int {
+        if isLossless {
+            let depth = bitDepth ?? 16
+            let rate = sampleRate ?? 44_100
+            let directBonus = (dashManifestBase64 == nil) ? 15 : 0
+            return 10_000 + depth * 200 + (rate / 100) + directBonus
+        }
+        let mime = (mimeType ?? "").lowercased()
+        let src = (sourceText ?? "").lowercased()
+        if mime.contains("mpegurl") {
+            return src.contains("full track") ? 2_400 : 2_200
+        }
+        if (codec ?? "").lowercased() == "mp3" {
+            return 2_800
+        }
+        return 1_600 + ((sampleRate ?? 44_100) / 1_000)
+    }
+
     public var qualityLine: String {
         var parts: [String] = []
         if let codec = codec?.uppercased(), !codec.isEmpty { parts.append(codec) }

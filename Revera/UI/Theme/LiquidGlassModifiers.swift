@@ -1,7 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Native Apple iOS 26 Liquid Glass view modifiers with clean native Material fallbacks for iOS 16–18.
+// Native Apple iOS 26 Liquid Glass view modifiers + high-refraction frosted glass & specular rim lighting for iOS 16–18.
 
 import SwiftUI
+
+public struct ScrollOffsetPreferenceKey: PreferenceKey {
+    public static var defaultValue: CGFloat = 0
+    public static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+/// Zero-height sentinel placed at the top of ScrollViews (`.coordinateSpace(name: "reveraScroll")`) to drive tab-bar auto-minimize.
+public struct ScrollCollapseReader: View {
+    public init() {}
+    public var body: some View {
+        GeometryReader { geo in
+            Color.clear
+                .preference(key: ScrollOffsetPreferenceKey.self, value: geo.frame(in: .named("reveraScroll")).minY)
+        }
+        .frame(height: 0)
+    }
+}
 
 public struct ReveraGlassGroup<Content: View>: View {
     private let spacing: CGFloat
@@ -46,14 +65,10 @@ public extension View {
                 }
             }
         } else {
-            self
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+            self.legacyLiquidGlassCapsule(tint: tint)
         }
         #else
-        self
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+        self.legacyLiquidGlassCapsule(tint: tint)
         #endif
     }
 
@@ -75,14 +90,10 @@ public extension View {
                 }
             }
         } else {
-            self
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+            self.legacyLiquidGlassCircle(tint: tint)
         }
         #else
-        self
-            .background(.ultraThinMaterial, in: Circle())
-            .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+        self.legacyLiquidGlassCircle(tint: tint)
         #endif
     }
 
@@ -98,13 +109,95 @@ public extension View {
         } else {
             self
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [.white.opacity(0.32), .white.opacity(0.08), .white.opacity(0.16)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.75
+                        )
+                )
         }
         #else
         self
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.6))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [.white.opacity(0.32), .white.opacity(0.08), .white.opacity(0.16)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.75
+                    )
+            )
         #endif
+    }
+
+    @ViewBuilder
+    private func legacyLiquidGlassCapsule(tint: Color?) -> some View {
+        self
+            .background {
+                ZStack {
+                    Capsule().fill(.ultraThinMaterial)
+                    if let tint {
+                        Capsule().fill(tint.opacity(0.18))
+                    } else {
+                        Capsule().fill(
+                            LinearGradient(
+                                colors: [.white.opacity(0.10), .white.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    }
+                }
+            }
+            .overlay(
+                Capsule().stroke(
+                    LinearGradient(
+                        colors: [.white.opacity(0.38), .white.opacity(0.10), .white.opacity(0.20)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.8
+                )
+            )
+    }
+
+    @ViewBuilder
+    private func legacyLiquidGlassCircle(tint: Color?) -> some View {
+        self
+            .background {
+                ZStack {
+                    Circle().fill(.ultraThinMaterial)
+                    if let tint {
+                        Circle().fill(tint.opacity(0.18))
+                    } else {
+                        Circle().fill(
+                            LinearGradient(
+                                colors: [.white.opacity(0.11), .white.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    }
+                }
+            }
+            .overlay(
+                Circle().stroke(
+                    LinearGradient(
+                        colors: [.white.opacity(0.38), .white.opacity(0.10), .white.opacity(0.20)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.8
+                )
+            )
     }
 
     @ViewBuilder

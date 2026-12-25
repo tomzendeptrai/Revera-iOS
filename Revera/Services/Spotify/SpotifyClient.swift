@@ -368,9 +368,9 @@ public actor SpotifyClient {
         }
         return Playlist(
             uri: p.str("uri") ?? uri,
-            name: p.str("name") ?? "",
-            description: p.str("description"),
-            owner: p.dict("owner")?.str("display_name"),
+            name: Self.cleanSpotifyText(p.str("name")) ?? "",
+            description: Self.cleanSpotifyText(p.str("description")),
+            owner: Self.cleanSpotifyText(p.dict("owner")?.str("display_name")),
             images: Self.parseWebAPIImages(p.array("images")),
             trackCount: p.dict("tracks")?.int("total") ?? 0,
             editable: false
@@ -511,8 +511,8 @@ public actor SpotifyClient {
         }
         let wTracks = root.array("tracks.items").compactMap { Self.parseWebAPITrack($0) }
         let wPlaylists = root.array("playlists.items").compactMap { p -> Playlist? in
-            guard let u = p.str("uri"), let n = p.str("name") else { return nil }
-            return Playlist(uri: u, name: n, description: p.str("description"), owner: p.dict("owner")?.str("display_name"), images: Self.parseWebAPIImages(p.array("images")), trackCount: p.dict("tracks")?.int("total") ?? 0, editable: false)
+            guard let u = p.str("uri"), let n = Self.cleanSpotifyText(p.str("name")) else { return nil }
+            return Playlist(uri: u, name: n, description: Self.cleanSpotifyText(p.str("description")), owner: Self.cleanSpotifyText(p.dict("owner")?.str("display_name")), images: Self.parseWebAPIImages(p.array("images")), trackCount: p.dict("tracks")?.int("total") ?? 0, editable: false)
         }
         let wAlbums = root.array("albums.items").compactMap { a -> Album? in
             guard let u = a.str("uri"), let n = a.str("name") else { return nil }
@@ -717,14 +717,58 @@ public actor SpotifyClient {
         )
     }
 
+    // MARK: - Spotify HTML / Entity Sanitizer
+
+    /// Strips `<a href="spotify:...">` HTML tags and decodes HTML entities (`&#x27;`, `&amp;`, `&quot;`, etc.) from Spotify metadata.
+    public static func cleanSpotifyText(_ raw: String?) -> String? {
+        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, s != "null" else {
+            return nil
+        }
+        if s.contains("<") {
+            s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        }
+        if s.contains("&") {
+            let named: [(String, String)] = [
+                ("&amp;", "&"), ("&quot;", "\""), ("&apos;", "'"),
+                ("&#x27;", "'"), ("&#39;", "'"), ("&#x2F;", "/"), ("&#47;", "/"),
+                ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "), ("&ndash;", "–"), ("&mdash;", "—")
+            ]
+            for (k, v) in named { s = s.replacingOccurrences(of: k, with: v, options: .caseInsensitive) }
+
+            if let hexRe = try? NSRegularExpression(pattern: #"&#x([0-9a-fA-F]+);"#) {
+                let ns = s as NSString
+                let matches = hexRe.matches(in: s, range: NSRange(location: 0, length: ns.length)).reversed()
+                for m in matches {
+                    if let code = UInt32(ns.substring(with: m.range(at: 1)), radix: 16),
+                       let scalar = UnicodeScalar(code) {
+                        s = (s as NSString).replacingCharacters(in: m.range, with: String(Character(scalar)))
+                    }
+                }
+            }
+            if let decRe = try? NSRegularExpression(pattern: #"&#(\d+);"#) {
+                let ns = s as NSString
+                let matches = decRe.matches(in: s, range: NSRange(location: 0, length: ns.length)).reversed()
+                for m in matches {
+                    if let code = UInt32(ns.substring(with: m.range(at: 1)), radix: 10),
+                       let scalar = UnicodeScalar(code) {
+                        s = (s as NSString).replacingCharacters(in: m.range, with: String(Character(scalar)))
+                    }
+                }
+            }
+        }
+        s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
+    }
+
     private static func parsePlaylist(_ d: [String: Any]?) -> Playlist? {
         guard let d, let uri = d.str("uri"), !uri.isEmpty else { return nil }
         let imgs = d.array("images.items").flatMap { parseImages($0.array("sources")) }
         return Playlist(
             uri: uri,
-            name: d.str("name") ?? "",
-            description: d.str("description"),
-            owner: d.str("ownerV2.data.name"),
+            name: cleanSpotifyText(d.str("name")) ?? "",
+            description: cleanSpotifyText(d.str("description")),
+            owner: cleanSpotifyText(d.str("ownerV2.data.name")),
             images: imgs,
             trackCount: d.int("content.totalCount") ?? 0,
             editable: d.bool("currentUserCapabilities.canEditItems") ?? false
@@ -762,19 +806,22 @@ public actor SpotifyClient {
         guard let uri = d.str("uri") ?? wrapper.str("_uri") ?? wrapper.str("uri") else { return nil }
         let typeName = d.str("__typename") ?? ""
         let kind: MediaKind = (typeName == "PseudoPlaylist") ? .likedSongs : MediaKind.of(uri)
-        guard let title = d.str("name") ?? d.str("profile.name") ?? d.str("displayName") ?? d.str("title.transformedLabel") ?? d.str("title") else {
+        guard let rawTitle = d.str("name") ?? d.str("profile.name") ?? d.str("displayName") ?? d.str("title.transformedLabel") ?? d.str("title"),
+              let title = cleanSpotifyText(rawTitle) else {
             return nil
         }
         let subtitle: String? = {
             switch typeName {
-            case "Playlist": return d.str("ownerV2.data.name") ?? d.str("description")
+            case "Playlist":
+                return cleanSpotifyText(d.str("ownerV2.data.name")) ?? cleanSpotifyText(d.str("description"))
             case "Album", "Track":
                 let s = parseArtistRefs(d.dict("artists")).map(\.name).joined(separator: ", ")
                 return s.isEmpty ? nil : s
             case "PseudoPlaylist":
                 if let c = d.int("count") { return "\(c) songs" }
                 return "Playlist"
-            default: return nil
+            default:
+                return cleanSpotifyText(d.str("subtitle")) ?? cleanSpotifyText(d.str("description"))
             }
         }()
         var imgs = parseImages(d.array("coverArt.sources"))

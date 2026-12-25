@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Native Apple NavigationStack + Liquid Glass Home View supporting Revera's Immersive & Classic card layouts.
+// Native Apple Music-inspired Home View: clean 1:1 square artwork cards (zero overflow, zero double-title overlap),
+// live Home lyrics banner, and scroll-driven tab bar / mini-player auto-minimize.
 
 import SwiftUI
 
@@ -10,7 +11,9 @@ public struct HomeView: View {
 
     public var body: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 20) {
+                ScrollCollapseReader()
+
                 filterChipsRow
 
                 HomeLiveLyricsBanner()
@@ -41,9 +44,11 @@ public struct HomeView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, bottomPadding)
+            .padding(.top, 6)
+            .padding(.bottom, 136)
         }
+        .coordinateSpace(name: "reveraScroll")
+        .onPreferenceChange(ScrollOffsetPreferenceKey.self) { app.handleScrollOffset($0) }
         .background(theme.background.ignoresSafeArea())
         .navigationTitle(app.homeFeed?.greeting ?? "Home")
         .navigationBarTitleDisplayMode(.large)
@@ -51,29 +56,22 @@ public struct HomeView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { app.showSettings = true } label: {
                     if let avatar = app.profile?.avatarURL, let url = URL(string: avatar) {
-                        AsyncImage(url: url) { img in
-                            img.resizable().aspectRatio(contentMode: .fill)
-                        } placeholder: {
-                            Image(systemName: "person.crop.circle")
-                        }
-                        .frame(width: 30, height: 30)
-                        .clipShape(Circle())
+                        ArtworkImage(url: url, cornerRadius: 16, fallbackIcon: "person.fill")
+                            .frame(width: 32, height: 32)
                     } else {
-                        Image(systemName: "gearshape")
+                        Image(systemName: "gearshape.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .frame(width: 34, height: 34)
+                            .reveraGlassCircle(interactive: true)
                     }
                 }
+                .buttonStyle(.plain)
             }
         }
         .refreshable {
             await app.loadHome(facet: app.selectedHomeFacet)
         }
-    }
-
-    private var bottomPadding: CGFloat {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) { return 24 }
-        #endif
-        return 84
     }
 
     private var filterChipsRow: some View {
@@ -100,7 +98,7 @@ public struct HomeView: View {
             Task { await app.loadHome(facet: facet) }
         } label: {
             Text(label)
-                .font(.subheadline.weight(.medium))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(selected ? .black : theme.text)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
@@ -111,17 +109,17 @@ public struct HomeView: View {
     }
 
     private func shortcutsGrid(_ cards: [MediaCard]) -> some View {
-        let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
-        return LazyVGrid(columns: cols, spacing: 8) {
+        let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+        return LazyVGrid(columns: cols, spacing: 10) {
             ForEach(cards.prefix(8)) { card in
                 Button { openCard(card) } label: {
                     HStack(spacing: 10) {
                         if card.kind == .likedSongs {
-                            LikedSongsTileArt(cornerRadius: theme.lookMode == .immersive ? 10 : 4)
-                                .frame(width: 54, height: 54)
+                            LikedSongsTileArt(cornerRadius: 8)
+                                .frame(width: 52, height: 52)
                         } else {
-                            ArtworkImage(url: card.coverURL, cornerRadius: theme.lookMode == .immersive ? 10 : 4)
-                                .frame(width: 54, height: 54)
+                            ArtworkImage(url: card.coverURL, cornerRadius: 8)
+                                .frame(width: 52, height: 52)
                         }
                         Text(card.title)
                             .font(.footnote.weight(.semibold))
@@ -130,9 +128,9 @@ public struct HomeView: View {
                             .multilineTextAlignment(.leading)
                         Spacer(minLength: 4)
                     }
-                    .frame(height: 54)
+                    .frame(height: 52)
                     .background(theme.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: theme.lookMode == .immersive ? 12 : 6, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
@@ -144,16 +142,13 @@ public struct HomeView: View {
             Text(shelf.title)
                 .font(.title3.weight(.bold))
                 .foregroundStyle(theme.text)
+                .lineLimit(1)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 14) {
                     ForEach(shelf.items) { card in
                         Button { openCard(card) } label: {
-                            if theme.lookMode == .immersive {
-                                immersiveCard(card)
-                            } else {
-                                classicCard(card)
-                            }
+                            appleMusicMediaCard(card)
                         }
                         .buttonStyle(.plain)
                     }
@@ -162,49 +157,34 @@ public struct HomeView: View {
         }
     }
 
-    private func immersiveCard(_ card: MediaCard) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            ArtworkImage(url: card.coverURL, cornerRadius: 18)
-                .frame(width: 210, height: 245)
-            LinearGradient(
-                colors: [.clear, .black.opacity(0.22), .black.opacity(0.85)],
-                startPoint: .top,
-                endPoint: .bottom
+    /// Clean 1:1 square artwork + typography underneath (Apple Music style — never crops Spotify Radio covers or overlaps baked-in titles!).
+    private func appleMusicMediaCard(_ card: MediaCard) -> some View {
+        let size: CGFloat = 158
+        let isArtist = card.kind == .artist
+        return VStack(alignment: isArtist ? .center : .leading, spacing: 7) {
+            ArtworkImage(
+                url: card.coverURL,
+                cornerRadius: isArtist ? (size / 2) : 14,
+                fallbackIcon: isArtist ? "person.fill" : "music.note"
             )
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            VStack(alignment: .leading, spacing: 2) {
+            .frame(width: size, height: size)
+            .shadow(color: .black.opacity(0.28), radius: 8, y: 4)
+
+            VStack(alignment: isArtist ? .center : .leading, spacing: 2) {
                 Text(card.title)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.white)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.text)
                     .lineLimit(1)
-                if let sub = card.subtitle {
+                if let sub = card.subtitle, !sub.isEmpty {
                     Text(sub)
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(theme.muted)
                         .lineLimit(1)
                 }
             }
-            .padding(12)
+            .frame(width: size, alignment: isArtist ? .center : .leading)
         }
-        .frame(width: 210, height: 245)
-    }
-
-    private func classicCard(_ card: MediaCard) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ArtworkImage(url: card.coverURL, cornerRadius: card.kind == .artist ? 76 : 10)
-                .frame(width: 152, height: 152)
-            Text(card.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(theme.text)
-                .lineLimit(1)
-            if let sub = card.subtitle {
-                Text(sub)
-                    .font(.caption)
-                    .foregroundStyle(theme.muted)
-                    .lineLimit(1)
-            }
-        }
-        .frame(width: 152)
+        .frame(width: size)
     }
 
     private func openCard(_ card: MediaCard) {
