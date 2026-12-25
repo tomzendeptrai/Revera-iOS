@@ -109,16 +109,18 @@ public struct SearchView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
-                    .padding(.bottom, 92)
+                    .padding(.bottom, 136)
                 }
             } else {
-                VStack(spacing: 10) {
+                VStack(spacing: 14) {
                     Spacer()
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 38))
-                        .foregroundStyle(theme.muted.opacity(0.6))
+                        .font(.system(size: 32, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .frame(width: 72, height: 72)
+                        .reveraGlassCircle(interactive: false)
                     Text("Search Spotify catalog")
-                        .font(.subheadline)
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(theme.muted)
                     Spacer()
                 }

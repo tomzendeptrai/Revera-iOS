@@ -204,14 +204,27 @@ public struct FullPlayerView: View {
                 .padding(.horizontal, 24)
                 .padding(.top, showLyrics ? 10 : 18)
 
-            // Shared Apple Music Transport Controls
-            HStack(spacing: 54) {
+            // Shared Apple Music Transport Controls + Liquid Glass Shuffle & Repeat
+            HStack(spacing: 0) {
+                Button { player.toggleShuffle() } label: {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(player.shuffle ? theme.accent : .white.opacity(0.65))
+                        .frame(width: 38, height: 38)
+                        .modifier(ActiveGlassCircleModifier(active: player.shuffle, tint: theme.accent))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
                 Button { player.previous() } label: {
                     Image(systemName: "backward.fill")
-                        .font(.system(size: 29, weight: .semibold))
+                        .font(.system(size: 28, weight: .semibold))
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
+
+                Spacer()
 
                 Button { player.togglePlayPause() } label: {
                     if player.isLoading {
@@ -225,13 +238,27 @@ public struct FullPlayerView: View {
                 .buttonStyle(.plain)
                 .frame(width: 60, height: 56)
 
+                Spacer()
+
                 Button { player.next() } label: {
                     Image(systemName: "forward.fill")
-                        .font(.system(size: 29, weight: .semibold))
+                        .font(.system(size: 28, weight: .semibold))
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
+
+                Spacer()
+
+                Button { player.cycleRepeatMode() } label: {
+                    Image(systemName: player.repeatSystemImage)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(player.repeatMode == .off ? .white.opacity(0.65) : theme.accent)
+                        .frame(width: 38, height: 38)
+                        .modifier(ActiveGlassCircleModifier(active: player.repeatMode != .off, tint: theme.accent))
+                }
+                .buttonStyle(.plain)
             }
+            .padding(.horizontal, 24)
             .padding(.top, showLyrics ? 12 : 18)
 
             // Shared Apple Music Capsule Volume Bar
@@ -255,40 +282,48 @@ public struct FullPlayerView: View {
             .padding(.horizontal, 24)
             .padding(.top, showLyrics ? 14 : 20)
 
-            // Shared Apple Music Bottom Action Row (Lyrics toggle pill, AirPlay, Queue)
-            HStack {
-                Button {
-                    withAnimation(.spring(response: 0.44, dampingFraction: 0.86)) {
-                        showLyrics.toggle()
+            // Shared Apple Music Bottom Action Row (Liquid Glass Lyrics toggle, AirPlay, Queue)
+            ReveraGlassGroup(spacing: 20) {
+                HStack {
+                    Button {
+                        withAnimation(.spring(response: 0.44, dampingFraction: 0.86)) {
+                            showLyrics.toggle()
+                        }
+                    } label: {
+                        Image(systemName: showLyrics ? "quote.bubble.fill" : "quote.bubble")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(showLyrics ? .black : .white.opacity(0.86))
+                            .frame(width: 44, height: 40)
+                            .background {
+                                if showLyrics {
+                                    Capsule().fill(Color.white.opacity(0.92))
+                                }
+                            }
+                            .modifier(InactiveGlassCircleModifier(active: showLyrics))
                     }
-                } label: {
-                    Image(systemName: showLyrics ? "quote.bubble.fill" : "quote.bubble")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(showLyrics ? .black : .white.opacity(0.78))
-                        .frame(width: 40, height: 36)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(showLyrics ? Color.white.opacity(0.88) : Color.clear)
-                        )
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    AirPlayRouteButton(tintColor: UIColor.white.withAlphaComponent(0.86))
+                        .frame(width: 30, height: 30)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 5)
+                        .reveraGlassCapsule(interactive: true)
+
+                    Spacer()
+
+                    Button { showQueue = true } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.86))
+                            .frame(width: 44, height: 40)
+                            .reveraGlassCircle(interactive: true)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                AirPlayRouteButton(tintColor: UIColor.white.withAlphaComponent(0.82))
-                    .frame(width: 34, height: 34)
-
-                Spacer()
-
-                Button { showQueue = true } label: {
-                    Image(systemName: "list.bullet")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.78))
-                        .frame(width: 40, height: 36)
-                }
-                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 42)
+            .padding(.horizontal, 34)
             .padding(.top, 12)
             .padding(.bottom, 16)
         }
@@ -329,6 +364,12 @@ public struct FullPlayerView: View {
 
     private var overflowMenuButton: some View {
         Menu {
+            Button { player.toggleShuffle() } label: {
+                Label(player.shuffle ? "Shuffle: On" : "Shuffle: Off", systemImage: "shuffle")
+            }
+            Button { player.cycleRepeatMode() } label: {
+                Label(player.repeatLabel, systemImage: player.repeatSystemImage)
+            }
             Button { showQualitySheet = true } label: {
                 Label("Bitrate & Sound Quality", systemImage: "waveform.badge.magnifyingglass")
             }
@@ -389,7 +430,7 @@ public struct FullPlayerView: View {
 
                 Spacer()
 
-                // Center quality & live measured bitrate badge (tap for full bitrate diagnostics!)
+                // Center quality & live measured bitrate badge (Liquid Glass pill)
                 Button { showQualitySheet = true } label: {
                     HStack(spacing: 4) {
                         if player.activeStream?.isLossless == true {
@@ -401,10 +442,10 @@ public struct FullPlayerView: View {
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .lineLimit(1)
                     }
-                    .foregroundStyle(.white.opacity(0.72))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(Color.white.opacity(0.10), in: Capsule())
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .reveraGlassCapsule(interactive: true)
                 }
                 .buttonStyle(.plain)
 
@@ -631,6 +672,34 @@ struct QueueSheetView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    ReveraGlassGroup(spacing: 10) {
+                        HStack(spacing: 10) {
+                            Button { player.toggleShuffle() } label: {
+                                Label(player.shuffle ? "Shuffle On" : "Shuffle", systemImage: "shuffle")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(player.shuffle ? theme.accent : .white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .reveraGlassCapsule(interactive: true, tint: player.shuffle ? theme.accent : nil)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button { player.cycleRepeatMode() } label: {
+                                Label(player.repeatLabel, systemImage: player.repeatSystemImage)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(player.repeatMode == .off ? .white : theme.accent)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .reveraGlassCapsule(interactive: true, tint: player.repeatMode == .off ? nil : theme.accent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                }
+
                 if let current = player.currentTrack {
                     Section("Now Playing") {
                         TrackRowView(track: current) { dismiss() }
@@ -734,5 +803,28 @@ struct SoundQualitySheetView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+}
+
+private struct ActiveGlassCircleModifier: ViewModifier {
+    let active: Bool
+    let tint: Color
+    func body(content: Content) -> some View {
+        if active {
+            content.reveraGlassCircle(interactive: true, tint: tint)
+        } else {
+            content.reveraGlassCircle(interactive: true)
+        }
+    }
+}
+
+private struct InactiveGlassCircleModifier: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        if active {
+            content
+        } else {
+            content.reveraGlassCircle(interactive: true)
+        }
     }
 }

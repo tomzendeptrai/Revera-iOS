@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Native Apple iOS 26 Liquid Glass view modifiers with clean native Material fallbacks for iOS 16–18.
+// Native Apple iOS 26 Liquid Glass view modifiers + luminous multi-layer Liquid Glass surfaces for iOS 16–18.
 
 import SwiftUI
 
@@ -46,14 +46,10 @@ public extension View {
                 }
             }
         } else {
-            self
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+            self.legacyLiquidGlassCapsule(tint: tint)
         }
         #else
-        self
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+        self.legacyLiquidGlassCapsule(tint: tint)
         #endif
     }
 
@@ -75,36 +71,130 @@ public extension View {
                 }
             }
         } else {
-            self
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+            self.legacyLiquidGlassCircle(tint: tint)
         }
         #else
-        self
-            .background(.ultraThinMaterial, in: Circle())
-            .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+        self.legacyLiquidGlassCircle(tint: tint)
         #endif
     }
 
     @ViewBuilder
-    func reveraGlassCard(cornerRadius: CGFloat = 16, interactive: Bool = false) -> some View {
+    func reveraGlassCard(cornerRadius: CGFloat = 16, interactive: Bool = false, tint: Color? = nil) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            if interactive {
-                self.glassEffect(.regular.interactive(), in: .rect(cornerRadius: cornerRadius))
+            if let tint {
+                if interactive {
+                    self.glassEffect(.regular.tint(tint).interactive(), in: .rect(cornerRadius: cornerRadius))
+                } else {
+                    self.glassEffect(.regular.tint(tint), in: .rect(cornerRadius: cornerRadius))
+                }
             } else {
-                self.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+                if interactive {
+                    self.glassEffect(.regular.interactive(), in: .rect(cornerRadius: cornerRadius))
+                } else {
+                    self.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+                }
             }
         } else {
-            self
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.6))
+            self.legacyLiquidGlassCard(cornerRadius: cornerRadius, tint: tint)
         }
         #else
-        self
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.6))
+        self.legacyLiquidGlassCard(cornerRadius: cornerRadius, tint: tint)
         #endif
+    }
+
+    @ViewBuilder
+    private func legacyLiquidGlassCapsule(tint: Color?) -> some View {
+        self
+            .background {
+                ZStack {
+                    Capsule().fill(.ultraThinMaterial)
+                    if let tint {
+                        Capsule().fill(tint.opacity(0.20))
+                    } else {
+                        Capsule().fill(
+                            LinearGradient(
+                                colors: [.white.opacity(0.13), .white.opacity(0.03), .white.opacity(0.06)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    }
+                }
+            }
+            .overlay(
+                Capsule().stroke(
+                    LinearGradient(
+                        colors: [.white.opacity(0.42), .white.opacity(0.10), .white.opacity(0.24)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.85
+                )
+            )
+    }
+
+    @ViewBuilder
+    private func legacyLiquidGlassCircle(tint: Color?) -> some View {
+        self
+            .background {
+                ZStack {
+                    Circle().fill(.ultraThinMaterial)
+                    if let tint {
+                        Circle().fill(tint.opacity(0.20))
+                    } else {
+                        Circle().fill(
+                            LinearGradient(
+                                colors: [.white.opacity(0.14), .white.opacity(0.03), .white.opacity(0.06)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    }
+                }
+            }
+            .overlay(
+                Circle().stroke(
+                    LinearGradient(
+                        colors: [.white.opacity(0.42), .white.opacity(0.10), .white.opacity(0.24)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.85
+                )
+            )
+    }
+
+    @ViewBuilder
+    private func legacyLiquidGlassCard(cornerRadius: CGFloat, tint: Color?) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        self
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    if let tint {
+                        shape.fill(tint.opacity(0.16))
+                    } else {
+                        shape.fill(
+                            LinearGradient(
+                                colors: [.white.opacity(0.11), .white.opacity(0.02), .white.opacity(0.05)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    }
+                }
+            }
+            .overlay(
+                shape.stroke(
+                    LinearGradient(
+                        colors: [.white.opacity(0.36), .white.opacity(0.08), .white.opacity(0.20)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.8
+                )
+            )
     }
 
     @ViewBuilder

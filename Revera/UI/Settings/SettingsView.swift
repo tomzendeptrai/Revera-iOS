@@ -95,7 +95,7 @@ public struct SettingsView: View {
             .listRowBackground(Color.white.opacity(0.06))
 
             Section("About & License") {
-                LabeledContent("Version", value: "1.4.1 (Classic v1.3 Player & Lyrics)")
+                LabeledContent("Version", value: "1.5.0 (Liquid Glass + Shuffle & Repeat)")
                 VStack(alignment: .leading, spacing: 6) {
                     Text("GPL-3.0 Open Source")
                         .font(.caption.weight(.semibold))

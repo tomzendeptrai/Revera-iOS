@@ -24,8 +24,18 @@ public final class AudioPlayerEngine: ObservableObject {
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var currentTime: TimeInterval = 0
     @Published public private(set) var duration: TimeInterval = 0
-    @Published public var shuffle: Bool = false
-    @Published public var repeatMode: RepeatMode = .off
+    @Published public var shuffle: Bool = UserDefaults.standard.bool(forKey: "revera.player.shuffle") {
+        didSet {
+            UserDefaults.standard.set(shuffle, forKey: "revera.player.shuffle")
+            shuffleBag.removeAll()
+            shufflePlayed = shuffle ? [currentIndex] : []
+        }
+    }
+    @Published public var repeatMode: RepeatMode = RepeatMode(rawValue: UserDefaults.standard.integer(forKey: "revera.player.repeat")) ?? .off {
+        didSet {
+            UserDefaults.standard.set(repeatMode.rawValue, forKey: "revera.player.repeat")
+        }
+    }
     @Published public var volume: Float = 1.0 {
         didSet { player.volume = volume }
     }
@@ -57,6 +67,9 @@ public final class AudioPlayerEngine: ObservableObject {
     private var pendingCandidates: [AudioStreamDescriptor] = []
     private var candidateIndex: Int = 0
     private var activeLoader: ChunkedStreamLoader?
+    private var shuffleBag: [Int] = []
+    private var shufflePlayed: Set<Int> = []
+    private var shuffleHistory: [Int] = []
 
     private var loadTask: Task<Void, Never>?
     private var canvasTask: Task<Void, Never>?
@@ -150,6 +163,9 @@ public final class AudioPlayerEngine: ObservableObject {
 
     public func play(track: Track, inQueue tracks: [Track]? = nil, contextName: String = "Queue") {
         self.contextName = contextName
+        self.shuffleBag.removeAll()
+        self.shufflePlayed.removeAll()
+        self.shuffleHistory.removeAll()
         if let tracks, !tracks.isEmpty {
             self.queue = tracks
             self.currentIndex = tracks.firstIndex(where: { $0.uri == track.uri }) ?? 0
@@ -219,21 +235,50 @@ public final class AudioPlayerEngine: ObservableObject {
         }
     }
 
-    public func next() {
+    public func toggleShuffle() {
+        shuffle.toggle()
+    }
+
+    public func next(manual: Bool = true) {
         guard !queue.isEmpty else { return }
-        if repeatMode == .track {
+        // Natural track completion repeats the same song in Repeat One mode; manual skip advances to next track.
+        if !manual && repeatMode == .track {
             seek(to: 0)
             player.play()
             isPlaying = true
             return
         }
         if shuffle && queue.count > 1 {
-            var nextIdx = Int.random(in: 0..<queue.count)
-            if nextIdx == currentIndex { nextIdx = (currentIndex + 1) % queue.count }
-            currentIndex = nextIdx
+            shufflePlayed.insert(currentIndex)
+            shuffleBag.removeAll { $0 == currentIndex || !queue.indices.contains($0) }
+            if shuffleBag.isEmpty {
+                var remaining = queue.indices.filter { !shufflePlayed.contains($0) }
+                if remaining.isEmpty {
+                    if repeatMode == .context || manual {
+                        shufflePlayed = [currentIndex]
+                        remaining = queue.indices.filter { $0 != currentIndex }
+                    } else {
+                        player.pause()
+                        isPlaying = false
+                        return
+                    }
+                }
+                remaining.shuffle()
+                shuffleBag = remaining
+            }
+            if let nextIdx = shuffleBag.first {
+                shuffleBag.removeFirst()
+                shuffleHistory.append(currentIndex)
+                if shuffleHistory.count > 50 { shuffleHistory.removeFirst() }
+                currentIndex = nextIdx
+            } else {
+                player.pause()
+                isPlaying = false
+                return
+            }
         } else if currentIndex + 1 < queue.count {
             currentIndex += 1
-        } else if repeatMode == .context {
+        } else if repeatMode == .context || (manual && repeatMode == .track) {
             currentIndex = 0
         } else {
             player.pause()
@@ -249,6 +294,11 @@ public final class AudioPlayerEngine: ObservableObject {
             return
         }
         guard !queue.isEmpty else { return }
+        if shuffle, let prevIdx = shuffleHistory.popLast(), queue.indices.contains(prevIdx) {
+            currentIndex = prevIdx
+            startCurrentTrack()
+            return
+        }
         if currentIndex > 0 {
             currentIndex -= 1
         } else if repeatMode == .context {
@@ -262,6 +312,18 @@ public final class AudioPlayerEngine: ObservableObject {
 
     public func cycleRepeatMode() {
         repeatMode = RepeatMode(rawValue: (repeatMode.rawValue + 1) % RepeatMode.allCases.count) ?? .off
+    }
+
+    public var repeatLabel: String {
+        switch repeatMode {
+        case .off: return "Repeat Off"
+        case .context: return "Repeat All"
+        case .track: return "Repeat One"
+        }
+    }
+
+    public var repeatSystemImage: String {
+        repeatMode == .track ? "repeat.1" : "repeat"
     }
 
     public func toggleLikeCurrentTrack() {
@@ -576,7 +638,7 @@ public final class AudioPlayerEngine: ObservableObject {
         ) { [weak self] notif in
             Task { @MainActor in
                 guard let self, let item = notif.object as? AVPlayerItem, item === self.player.currentItem else { return }
-                self.next()
+                self.next(manual: false)
             }
         }
 
