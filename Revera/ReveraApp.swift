@@ -57,6 +57,7 @@ struct RootContainerView: View {
                     .environmentObject(theme)
                     .environmentObject(auth)
                     .environmentObject(app.losslessSettings)
+                    .environmentObject(app.player)
             }
             .preferredColorScheme(.dark)
             .reveraSheetMaterial()

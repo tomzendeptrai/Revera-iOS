@@ -3,6 +3,7 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+import MediaPlayer
 import UIKit
 
 public struct ArtworkImage: View {
@@ -134,7 +135,37 @@ public struct AirPlayRouteButton: UIViewRepresentable {
     }
 }
 
+/// Hidden MPVolumeView bridge that lets a custom Apple Music slider adjust iOS hardware system volume.
+public struct SystemVolumeBridge: UIViewRepresentable {
+    @EnvironmentObject var player: AudioPlayerEngine
+
+    public init() {}
+
+    public func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+        view.alpha = 0.001
+        view.isUserInteractionEnabled = false
+        bindSetter(for: view)
+        return view
+    }
+
+    public func updateUIView(_ uiView: MPVolumeView, context: Context) {
+        bindSetter(for: uiView)
+    }
+
+    private func bindSetter(for volumeView: MPVolumeView) {
+        player.systemVolumeSetter = { [weak volumeView] value in
+            guard let slider = volumeView?.subviews.compactMap({ $0 as? UISlider }).first else { return }
+            DispatchQueue.main.async {
+                slider.setValue(value, animated: false)
+                slider.sendActions(for: .valueChanged)
+            }
+        }
+    }
+}
+
 public struct TrackRowView: View {
+    @EnvironmentObject var app: AppState
     @EnvironmentObject var theme: ThemeManager
     @EnvironmentObject var player: AudioPlayerEngine
 
@@ -192,6 +223,33 @@ public struct TrackRowView: View {
                 }
                 Button { player.addToQueue(track) } label: {
                     Label("Add to Queue", systemImage: "text.append")
+                }
+                if let artist = track.artists.first {
+                    Button {
+                        app.navigate(to: .artist(uri: artist.uri, name: artist.name, imageURL: track.coverURL))
+                    } label: {
+                        Label("Go to Artist", systemImage: "person.wave.2")
+                    }
+                }
+                if let album = track.album {
+                    Button {
+                        app.navigate(to: .album(uri: album.uri, title: album.name, coverURL: album.coverURL ?? track.coverURL))
+                    } label: {
+                        Label("Go to Album", systemImage: "square.stack")
+                    }
+                }
+                if player.isTrackDownloaded(track) {
+                    Button(role: .destructive) { player.deleteDownload(for: track) } label: {
+                        Label("Remove Download", systemImage: "trash")
+                    }
+                } else {
+                    Button { player.downloadTrack(track) } label: {
+                        Label(
+                            player.isTrackDownloading(track) ? "Downloading..." : "Download Song",
+                            systemImage: "arrow.down.circle"
+                        )
+                    }
+                    .disabled(player.isTrackDownloading(track))
                 }
             } label: {
                 Image(systemName: "ellipsis")

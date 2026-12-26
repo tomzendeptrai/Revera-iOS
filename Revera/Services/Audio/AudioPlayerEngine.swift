@@ -14,6 +14,12 @@ public enum RepeatMode: Int, CaseIterable {
     case track = 2
 }
 
+public enum SleepTimerMode: Equatable {
+    case off
+    case countdown(endDate: Date)
+    case endOfTrack
+}
+
 @MainActor
 public final class AudioPlayerEngine: ObservableObject {
     @Published public private(set) var currentTrack: Track?
@@ -29,6 +35,8 @@ public final class AudioPlayerEngine: ObservableObject {
             UserDefaults.standard.set(shuffle, forKey: "revera.player.shuffle")
             shuffleBag.removeAll()
             shufflePlayed = shuffle ? [currentIndex] : []
+            if shuffle { ensureShuffleBagPopulated() }
+            scheduleLookahead()
         }
     }
     @Published public var repeatMode: RepeatMode = RepeatMode(rawValue: UserDefaults.standard.integer(forKey: "revera.player.repeat")) ?? .off {
@@ -36,9 +44,39 @@ public final class AudioPlayerEngine: ObservableObject {
             UserDefaults.standard.set(repeatMode.rawValue, forKey: "revera.player.repeat")
         }
     }
-    @Published public var volume: Float = 1.0 {
-        didSet { player.volume = volume }
+    /// Crossfade duration in seconds (0 = Off, 1...12s).
+    @Published public var crossfadeSeconds: Double = {
+        if UserDefaults.standard.object(forKey: "revera.player.crossfade") == nil { return 3.0 }
+        return max(0, min(12, UserDefaults.standard.double(forKey: "revera.player.crossfade")))
+    }() {
+        didSet {
+            let clamped = max(0, min(12, crossfadeSeconds.rounded()))
+            if clamped != crossfadeSeconds { crossfadeSeconds = clamped; return }
+            UserDefaults.standard.set(clamped, forKey: "revera.player.crossfade")
+        }
     }
+    /// Number of upcoming tracks to pre-cache ahead in the queue (2...5).
+    @Published public var precacheCount: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "revera.player.precacheCount")
+        return (2...5).contains(saved) ? saved : 2
+    }() {
+        didSet {
+            let clamped = max(2, min(5, precacheCount))
+            if clamped != precacheCount { precacheCount = clamped; return }
+            UserDefaults.standard.set(clamped, forKey: "revera.player.precacheCount")
+            scheduleLookahead()
+        }
+    }
+    /// Device hardware output volume (0.0...1.0), synced bidirectionally with iOS system volume.
+    @Published public var systemVolume: Float = AVAudioSession.sharedInstance().outputVolume
+    public var systemVolumeSetter: ((Float) -> Void)?
+    /// Sleep timer state & live remaining seconds.
+    @Published public private(set) var sleepTimerMode: SleepTimerMode = .off
+    @Published public private(set) var sleepTimerRemainingSeconds: Int = 0
+    /// Offline downloaded track IDs (persisted in Documents/Downloads).
+    @Published public private(set) var downloadedTrackIds: Set<String> = []
+    @Published public private(set) var downloadingTrackIds: Set<String> = []
+    @Published public private(set) var precachedTrackCount: Int = 0
     @Published public private(set) var activeStream: AudioStreamDescriptor?
     @Published public private(set) var measuredBitrateKbps: Int?
     @Published public private(set) var measuredStreamBytes: Int64?
@@ -57,12 +95,15 @@ public final class AudioPlayerEngine: ObservableObject {
     private let spotify: SpotifyClient
     private let theme: ThemeManager
 
-    private let player = AVPlayer()
+    private var player = AVPlayer()
+    private var outgoingPlayer: AVPlayer?
+    private var outgoingLoader: ChunkedStreamLoader?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
     private var itemStatusObs: NSKeyValueObservation?
     private var timeControlObs: NSKeyValueObservation?
+    private var systemVolumeObs: NSKeyValueObservation?
 
     private var pendingCandidates: [AudioStreamDescriptor] = []
     private var candidateIndex: Int = 0
@@ -73,10 +114,14 @@ public final class AudioPlayerEngine: ObservableObject {
 
     private var loadTask: Task<Void, Never>?
     private var upgradeTask: Task<Void, Never>?
+    private var fullRemuxTask: Task<Void, Never>?
+    private var crossfadeTask: Task<Void, Never>?
+    private var sleepTimerTask: Task<Void, Never>?
     private var canvasTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var bitrateTask: Task<Void, Never>?
     private var lookaheadTask: Task<Void, Never>?
+    private var isCrossfading: Bool = false
     private var currentArtworkImage: UIImage?
     private var clockAnchorTrackTime: TimeInterval = 0
     private var clockAnchorWallDate: Date = Date()
@@ -93,11 +138,14 @@ public final class AudioPlayerEngine: ObservableObject {
         self.lyricsService = lyricsService
         self.spotify = spotify
         self.theme = theme
-        self.player.automaticallyWaitsToMinimizeStalling = true
+        self.player.automaticallyWaitsToMinimizeStalling = false
 
         configureAudioSession()
         configureRemoteCommands()
-        attachObservers()
+        attachNotificationObservers()
+        attachPlayerObservers()
+        observeSystemVolume()
+        refreshDownloadedTrackIds()
     }
 
     deinit {
@@ -106,7 +154,9 @@ public final class AudioPlayerEngine: ObservableObject {
         if let fail = failObserver { NotificationCenter.default.removeObserver(fail) }
         itemStatusObs?.invalidate()
         timeControlObs?.invalidate()
+        systemVolumeObs?.invalidate()
         activeLoader?.cancelAll()
+        outgoingLoader?.cancelAll()
     }
 
     // MARK: - 60fps Smooth Playhead & Bitrate Formatting
@@ -201,6 +251,7 @@ public final class AudioPlayerEngine: ObservableObject {
     }
 
     public func togglePlayPause() {
+        cancelCrossfade()
         if isPlaying {
             player.pause()
             isPlaying = false
@@ -229,6 +280,7 @@ public final class AudioPlayerEngine: ObservableObject {
     }
 
     public func seek(to seconds: TimeInterval) {
+        cancelCrossfade()
         let clamped = max(0, min(seconds, max(duration, 0)))
         currentTime = clamped
         clockAnchorTrackTime = clamped
@@ -247,8 +299,168 @@ public final class AudioPlayerEngine: ObservableObject {
         shuffle.toggle()
     }
 
+    // MARK: - System Volume Sync
+
+    private func observeSystemVolume() {
+        let session = AVAudioSession.sharedInstance()
+        systemVolume = session.outputVolume
+        systemVolumeObs = session.observe(\.outputVolume, options: [.new]) { [weak self] s, _ in
+            let vol = s.outputVolume
+            Task { @MainActor in
+                self?.systemVolume = vol
+            }
+        }
+    }
+
+    public func setSystemVolume(_ value: Float) {
+        let clamped = max(0, min(1, value))
+        systemVolume = clamped
+        systemVolumeSetter?(clamped)
+    }
+
+    // MARK: - Sleep Timer
+
+    public var isSleepTimerActive: Bool {
+        sleepTimerMode != .off
+    }
+
+    public var sleepTimerLabel: String {
+        switch sleepTimerMode {
+        case .off:
+            return "Off"
+        case .endOfTrack:
+            return "End of Track"
+        case .countdown:
+            let mins = sleepTimerRemainingSeconds / 60
+            let secs = sleepTimerRemainingSeconds % 60
+            return String(format: "%d:%02d", mins, secs)
+        }
+    }
+
+    public func setSleepTimer(minutes: Int) {
+        sleepTimerTask?.cancel()
+        guard minutes > 0 else {
+            cancelSleepTimer()
+            return
+        }
+        let endDate = Date().addingTimeInterval(Double(minutes) * 60.0)
+        sleepTimerMode = .countdown(endDate: endDate)
+        sleepTimerRemainingSeconds = minutes * 60
+        sleepTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                let rem = Int(ceil(endDate.timeIntervalSinceNow))
+                if rem <= 0 {
+                    self.sleepTimerRemainingSeconds = 0
+                    await self.triggerSleepTimerFadeOut()
+                    return
+                }
+                self.sleepTimerRemainingSeconds = rem
+            }
+        }
+    }
+
+    public func setSleepTimerEndOfTrack() {
+        sleepTimerTask?.cancel()
+        sleepTimerRemainingSeconds = 0
+        sleepTimerMode = .endOfTrack
+    }
+
+    public func cancelSleepTimer() {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimerMode = .off
+        sleepTimerRemainingSeconds = 0
+        if !isCrossfading { player.volume = 1.0 }
+    }
+
+    private func triggerSleepTimerFadeOut() async {
+        cancelCrossfade()
+        if isPlaying {
+            let steps = 16
+            for i in 1...steps {
+                guard !Task.isCancelled else { break }
+                player.volume = max(0, 1.0 - Float(i) / Float(steps))
+                try? await Task.sleep(nanoseconds: 120_000_000)
+            }
+            player.pause()
+            isPlaying = false
+        }
+        player.volume = 1.0
+        sleepTimerMode = .off
+        sleepTimerRemainingSeconds = 0
+        updateNowPlayingInfo()
+    }
+
+    // MARK: - Queue Ordering, Pre-Cache Peek & Shuffle
+
+    private func ensureShuffleBagPopulated() {
+        guard shuffle, queue.count > 1 else { return }
+        shuffleBag.removeAll { $0 == currentIndex || !queue.indices.contains($0) }
+        if shuffleBag.isEmpty {
+            shufflePlayed.insert(currentIndex)
+            var remaining = queue.indices.filter { !shufflePlayed.contains($0) }
+            if remaining.isEmpty && repeatMode == .context {
+                shufflePlayed = [currentIndex]
+                remaining = queue.indices.filter { $0 != currentIndex }
+            }
+            remaining.shuffle()
+            shuffleBag = remaining
+        }
+    }
+
+    private func peekNextIndex(manual: Bool) -> Int? {
+        guard !queue.isEmpty else { return nil }
+        if !manual && repeatMode == .track { return currentIndex }
+        if shuffle && queue.count > 1 {
+            ensureShuffleBagPopulated()
+            if let first = shuffleBag.first { return first }
+            if repeatMode == .context || manual {
+                var pool = queue.indices.filter { $0 != currentIndex }
+                pool.shuffle()
+                shuffleBag = pool
+                return shuffleBag.first
+            }
+            return nil
+        }
+        if currentIndex + 1 < queue.count { return currentIndex + 1 }
+        if repeatMode == .context || (manual && repeatMode == .track) { return 0 }
+        return nil
+    }
+
+    private func upcomingTrackIndices(limit: Int) -> [Int] {
+        guard !queue.isEmpty, limit > 0 else { return [] }
+        if shuffle && queue.count > 1 {
+            ensureShuffleBagPopulated()
+            return Array(shuffleBag.prefix(limit))
+        }
+        var out: [Int] = []
+        var idx = currentIndex + 1
+        while out.count < limit {
+            if idx < queue.count {
+                out.append(idx)
+                idx += 1
+            } else if repeatMode == .context, queue.count > 1 {
+                idx = 0
+                if idx == currentIndex || out.contains(idx) { break }
+            } else {
+                break
+            }
+        }
+        return out
+    }
+
     public func next(manual: Bool = true) {
+        cancelCrossfade()
         guard !queue.isEmpty else { return }
+        if !manual && sleepTimerMode == .endOfTrack {
+            player.pause()
+            isPlaying = false
+            sleepTimerMode = .off
+            updateNowPlayingInfo()
+            return
+        }
         // Natural track completion repeats the same song in Repeat One mode; manual skip advances to next track.
         if !manual && repeatMode == .track {
             seek(to: 0)
@@ -256,43 +468,19 @@ public final class AudioPlayerEngine: ObservableObject {
             isPlaying = true
             return
         }
-        if shuffle && queue.count > 1 {
-            shufflePlayed.insert(currentIndex)
-            shuffleBag.removeAll { $0 == currentIndex || !queue.indices.contains($0) }
-            if shuffleBag.isEmpty {
-                var remaining = queue.indices.filter { !shufflePlayed.contains($0) }
-                if remaining.isEmpty {
-                    if repeatMode == .context || manual {
-                        shufflePlayed = [currentIndex]
-                        remaining = queue.indices.filter { $0 != currentIndex }
-                    } else {
-                        player.pause()
-                        isPlaying = false
-                        return
-                    }
-                }
-                remaining.shuffle()
-                shuffleBag = remaining
-            }
-            if let nextIdx = shuffleBag.first {
-                shuffleBag.removeFirst()
-                shuffleHistory.append(currentIndex)
-                if shuffleHistory.count > 50 { shuffleHistory.removeFirst() }
-                currentIndex = nextIdx
-            } else {
-                player.pause()
-                isPlaying = false
-                return
-            }
-        } else if currentIndex + 1 < queue.count {
-            currentIndex += 1
-        } else if repeatMode == .context || (manual && repeatMode == .track) {
-            currentIndex = 0
-        } else {
+        guard let nextIdx = peekNextIndex(manual: manual) else {
             player.pause()
             isPlaying = false
             return
         }
+        if shuffle && queue.count > 1 {
+            shufflePlayed.insert(currentIndex)
+            if shuffleBag.first == nextIdx { shuffleBag.removeFirst() }
+            else { shuffleBag.removeAll { $0 == nextIdx } }
+            shuffleHistory.append(currentIndex)
+            if shuffleHistory.count > 50 { shuffleHistory.removeFirst() }
+        }
+        currentIndex = nextIdx
         startCurrentTrack()
     }
 
@@ -355,6 +543,8 @@ public final class AudioPlayerEngine: ObservableObject {
 
         loadTask?.cancel()
         upgradeTask?.cancel()
+        fullRemuxTask?.cancel()
+        cancelCrossfade()
         canvasTask?.cancel()
         lyricsTask?.cancel()
         bitrateTask?.cancel()
@@ -432,6 +622,29 @@ public final class AudioPlayerEngine: ObservableObject {
             guard let self else { return }
             var startedPlayback = false
             var failedKeys = Set<String>()
+
+            // Instant offline playback when the user has already downloaded this song!
+            if let offlineURL = self.downloadedFileURL(forTrackId: track.spotifyId) {
+                let offlineExt = offlineURL.pathExtension.lowercased()
+                let offlineDesc = AudioStreamDescriptor(
+                    url: offlineURL,
+                    dashManifestBase64: nil,
+                    headers: [:],
+                    mimeType: offlineExt == "flac" ? "audio/flac" : "audio/mp4",
+                    codec: offlineExt == "flac" ? "flac" : "aac",
+                    bitDepth: offlineExt == "flac" ? 16 : nil,
+                    sampleRate: 44_100,
+                    sourceText: "Offline Download",
+                    providerId: "offline",
+                    providerName: "Downloaded",
+                    expiresAt: nil
+                )
+                self.lastAttempts = [SourceAttemptLog(sourceName: "Downloaded", outcome: "offline", elapsedMs: 0, detail: offlineURL.lastPathComponent)]
+                self.pendingCandidates = [offlineDesc]
+                self.candidateIndex = 0
+                await self.playCandidate(at: 0, for: track)
+                return
+            }
 
             for await update in await self.resolver.resolveProgressive(track: track, highQualityWindowSeconds: 6.0) {
                 guard !Task.isCancelled, self.currentTrack?.uri == track.uri else { return }
@@ -515,13 +728,14 @@ public final class AudioPlayerEngine: ObservableObject {
             measuredStreamBytes = nil
             observedNetworkKbps = nil
             player.replaceCurrentItem(with: item)
-            player.volume = volume
+            player.volume = 1.0
             clockAnchorTrackTime = 0
             clockAnchorWallDate = Date()
             player.play()
             isPlaying = true
             startBitrateMeasurement(for: desc, item: item, track: track)
             updateNowPlayingInfo()
+            scheduleFullTrackBackgroundCache(for: desc, trackId: track.spotifyId)
         } catch {
             lastAttempts.append(SourceAttemptLog(sourceName: desc.providerName, outcome: "prepare-error", elapsedMs: 0, detail: error.localizedDescription))
             await tryNextCandidate(for: track, resumeAt: resumeAt)
@@ -617,36 +831,100 @@ public final class AudioPlayerEngine: ObservableObject {
             }
 
             player.replaceCurrentItem(with: item)
-            player.volume = volume
+            player.volume = 1.0
             if shouldKeepPlaying {
                 player.play()
                 isPlaying = true
             }
             startBitrateMeasurement(for: desc, item: item, track: track)
             updateNowPlayingInfo()
+            scheduleFullTrackBackgroundCache(for: desc, trackId: track.spotifyId)
         } catch {
             lastAttempts.append(SourceAttemptLog(sourceName: desc.providerName, outcome: "upgrade-skip", elapsedMs: 0, detail: error.localizedDescription))
         }
     }
 
-    private func preparePlayerItem(for desc: AudioStreamDescriptor, trackId: String) async throws -> (AVPlayerItem, ChunkedStreamLoader?) {
-        // 1. Tidal / Hi-Res MPEG-DASH fMP4-FLAC manifest -> remux to cached native .flac file.
+    private func preparePlayerItem(
+        for desc: AudioStreamDescriptor,
+        trackId: String,
+        allowFastChunkPreview: Bool = true
+    ) async throws -> (AVPlayerItem, ChunkedStreamLoader?) {
+        // 0. Instant local playback from Permanent Downloads or Pre-cache!
+        if let localDownload = downloadedFileURL(forTrackId: trackId) {
+            return (AVPlayerItem(url: localDownload), nil)
+        }
+        if let cachedFile = cachedAudioFileURL(forTrackId: trackId, isLossless: desc.isLossless) {
+            return (AVPlayerItem(url: cachedFile), nil)
+        }
+
+        // 1. Tidal / Hi-Res MPEG-DASH fMP4-FLAC manifest -> fast-start first 4 segments (~12s) immediately,
+        // then finish full track remux in background and hot-swap seamlessly at currentTime!
         if let manifest = desc.dashManifestBase64, !manifest.isEmpty {
-            let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-                .appendingPathComponent("ReveraDashFlac", isDirectory: true)
-            try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-            let dest = cacheDir.appendingPathComponent("\(trackId).flac")
-            let localURL = try await DashFlacRemuxer.remuxToFile(manifestRaw: manifest, headers: desc.headers, destinationURL: dest)
-            return (AVPlayerItem(url: localURL), nil)
+            let dest = dashFlacCacheDir().appendingPathComponent("\(trackId).flac")
+            if FileManager.default.fileExists(atPath: dest.path),
+               let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
+               let sz = attrs[.size] as? Int64, sz > 32_768 {
+                return (AVPlayerItem(url: dest), nil)
+            }
+
+            if allowFastChunkPreview {
+                let previewURL = dashFlacCacheDir().appendingPathComponent("\(trackId).preview.flac")
+                final class OnceBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var resumed = false
+                    private let cont: CheckedContinuation<URL, Error>
+                    init(_ cont: CheckedContinuation<URL, Error>) { self.cont = cont }
+                    @discardableResult
+                    func resume(_ result: Result<URL, Error>) -> Bool {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        guard !resumed else { return false }
+                        resumed = true
+                        cont.resume(with: result)
+                        return true
+                    }
+                }
+                let initialReadyURL: URL = try await withCheckedThrowingContinuation { cont in
+                    let box = OnceBox(cont)
+                    fullRemuxTask?.cancel()
+                    fullRemuxTask = Task { [weak self] in
+                        do {
+                            let fullURL = try await DashFlacRemuxer.remuxProgressive(
+                                manifestRaw: manifest,
+                                headers: desc.headers,
+                                initialSegmentCount: 4,
+                                previewURL: previewURL,
+                                destinationURL: dest,
+                                onInitialReady: { readyPreview in
+                                    box.resume(.success(readyPreview))
+                                }
+                            )
+                            if !box.resume(.success(fullURL)) {
+                                await MainActor.run {
+                                    self?.handoffFullDashFlac(localURL: fullURL, trackId: trackId, desc: desc)
+                                }
+                            }
+                        } catch {
+                            box.resume(.failure(error))
+                        }
+                    }
+                }
+                return (AVPlayerItem(url: initialReadyURL), nil)
+            } else {
+                let localURL = try await DashFlacRemuxer.remuxToFile(manifestRaw: manifest, headers: desc.headers, destinationURL: dest)
+                return (AVPlayerItem(url: localURL), nil)
+            }
         }
 
         guard let url = desc.url else {
             throw NSError(domain: "ReveraAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing audio URL"])
         }
 
+        if url.isFileURL {
+            return (AVPlayerItem(url: url), nil)
+        }
+
         // 2. YouTube googlevideo.com rejects AVPlayer's open-ended `Range: bytes=0-` with HTTP 403.
-        // Serve bounded 128 KB Range chunks natively in-process via AVAssetResourceLoaderDelegate.
-        // shortcut: anonymous YouTube mobile streams are server-capped near ~1 MiB; connect Tidal/Qobuz/Amazon Lossless for full-track FLAC.
         let isHLS = desc.mimeType?.lowercased().contains("mpegurl") == true || url.pathExtension.lowercased() == "m3u8"
         if !isHLS, let host = url.host?.lowercased(), host.contains("googlevideo.com"),
            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
@@ -661,7 +939,9 @@ public final class AudioPlayerEngine: ObservableObject {
                 )
                 let asset = AVURLAsset(url: customURL)
                 asset.resourceLoader.setDelegate(loader, queue: loader.queue)
-                return (AVPlayerItem(asset: asset), loader)
+                let item = AVPlayerItem(asset: asset)
+                item.preferredForwardBufferDuration = 2.5
+                return (item, loader)
             }
         }
 
@@ -671,18 +951,451 @@ public final class AudioPlayerEngine: ObservableObject {
         } else {
             asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": desc.headers])
         }
-        return (AVPlayerItem(asset: asset), nil)
+        // Start playback after buffering only the first small chunk (~2.5s), streaming the full song afterwards.
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 2.5
+        return (item, nil)
+    }
+
+    private func handoffFullDashFlac(localURL: URL, trackId: String, desc: AudioStreamDescriptor) {
+        guard currentTrack?.spotifyId == trackId, !isCrossfading else { return }
+        let resumePos = currentTime
+        let wasPlaying = isPlaying
+        let fullItem = AVPlayerItem(url: localURL)
+        itemStatusObs?.invalidate()
+        itemStatusObs = fullItem.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === observed, observed.status == .readyToPlay else { return }
+                if resumePos > 0.3 {
+                    await self.player.seek(
+                        to: CMTime(seconds: resumePos, preferredTimescale: 1000),
+                        toleranceBefore: .zero,
+                        toleranceAfter: .zero
+                    )
+                }
+                if wasPlaying {
+                    self.player.play()
+                    self.isPlaying = true
+                }
+                self.clockAnchorTrackTime = resumePos
+                self.clockAnchorWallDate = Date()
+                self.updateNowPlayingInfo()
+            }
+        }
+        player.replaceCurrentItem(with: fullItem)
+        player.volume = 1.0
+        if wasPlaying { player.play() }
+        if let track = currentTrack {
+            startBitrateMeasurement(for: desc, item: fullItem, track: track)
+        }
+    }
+
+    // MARK: - Dual-AVPlayer Equal-Power Crossfade
+
+    private func cancelCrossfade() {
+        crossfadeTask?.cancel()
+        crossfadeTask = nil
+        outgoingPlayer?.pause()
+        outgoingPlayer = nil
+        outgoingLoader?.cancelAll()
+        outgoingLoader = nil
+        isCrossfading = false
+        player.volume = 1.0
+    }
+
+    private func maybeTriggerCrossfade() {
+        guard crossfadeSeconds >= 1.0,
+              isPlaying,
+              !isLoading,
+              !isCrossfading,
+              repeatMode != .track,
+              sleepTimerMode != .endOfTrack,
+              duration > crossfadeSeconds + 4.0 else { return }
+        let remaining = duration - currentTime
+        guard remaining <= crossfadeSeconds && remaining > 0.35 else { return }
+        guard let nextIdx = peekNextIndex(manual: false),
+              queue.indices.contains(nextIdx),
+              nextIdx != currentIndex else { return }
+
+        isCrossfading = true
+        let fadeDur = min(crossfadeSeconds, remaining)
+        crossfadeTask = Task { [weak self] in
+            await self?.runCrossfade(toIndex: nextIdx, duration: fadeDur)
+        }
+    }
+
+    private func runCrossfade(toIndex nextIdx: Int, duration fadeDur: TimeInterval) async {
+        guard queue.indices.contains(nextIdx) else { isCrossfading = false; return }
+        let nextTrack = queue[nextIdx]
+
+        let (candidates, attempts) = await resolver.resolveCandidates(track: nextTrack)
+        guard !Task.isCancelled, let best = candidates.first else {
+            isCrossfading = false
+            return
+        }
+
+        do {
+            let (nextItem, nextLoader) = try await preparePlayerItem(for: best, trackId: nextTrack.spotifyId, allowFastChunkPreview: false)
+            guard !Task.isCancelled else {
+                nextLoader?.cancelAll()
+                isCrossfading = false
+                return
+            }
+
+            if best.dashManifestBase64 == nil && !(best.url?.isFileURL ?? false) {
+                _ = try? await nextItem.asset.load(.isPlayable)
+                guard !Task.isCancelled else {
+                    nextLoader?.cancelAll()
+                    isCrossfading = false
+                    return
+                }
+            }
+
+            let incomingPlayer = AVPlayer(playerItem: nextItem)
+            incomingPlayer.automaticallyWaitsToMinimizeStalling = false
+            incomingPlayer.volume = 0.0
+
+            // Commit queue transition & swap active player cleanly.
+            if shuffle && queue.count > 1 {
+                shufflePlayed.insert(currentIndex)
+                if shuffleBag.first == nextIdx { shuffleBag.removeFirst() }
+                else { shuffleBag.removeAll { $0 == nextIdx } }
+                shuffleHistory.append(currentIndex)
+                if shuffleHistory.count > 50 { shuffleHistory.removeFirst() }
+            }
+            currentIndex = nextIdx
+            currentTrack = nextTrack
+            lastAttempts = attempts
+            pendingCandidates = candidates
+            candidateIndex = 0
+            activeStream = best
+            measuredBitrateKbps = nil
+            measuredStreamBytes = nil
+            observedNetworkKbps = nil
+            currentTime = 0
+            duration = max(nextTrack.durationSeconds, 1)
+            clockAnchorTrackTime = 0
+            clockAnchorWallDate = Date()
+
+            let prevPlayer = self.player
+            let prevLoader = self.activeLoader
+            detachPlayerObservers(from: prevPlayer)
+            self.outgoingPlayer = prevPlayer
+            self.outgoingLoader = prevLoader
+            self.player = incomingPlayer
+            self.activeLoader = nextLoader
+            attachPlayerObservers()
+
+            incomingPlayer.play()
+            isPlaying = true
+            isLoading = false
+            startBitrateMeasurement(for: best, item: nextItem, track: nextTrack)
+            loadTrackSideMetadata(for: nextTrack)
+            updateNowPlayingInfo()
+
+            let steps = 24
+            let stepNs = UInt64(max(0.04, fadeDur / Double(steps)) * 1_000_000_000)
+            for i in 1...steps {
+                guard !Task.isCancelled else { break }
+                let progress = Float(i) / Float(steps)
+                let angle = progress * (.pi / 2.0)
+                prevPlayer.volume = cos(angle)
+                incomingPlayer.volume = sin(angle)
+                try? await Task.sleep(nanoseconds: stepNs)
+            }
+
+            prevPlayer.pause()
+            prevLoader?.cancelAll()
+            if self.outgoingPlayer === prevPlayer { self.outgoingPlayer = nil }
+            if self.outgoingLoader === prevLoader { self.outgoingLoader = nil }
+            incomingPlayer.volume = 1.0
+            isCrossfading = false
+            scheduleLookahead()
+        } catch {
+            isCrossfading = false
+        }
+    }
+
+    private func loadTrackSideMetadata(for track: Track) {
+        canvasTask?.cancel()
+        lyricsTask?.cancel()
+        animatedCover = nil
+        currentLyrics = nil
+        isLyricsLoading = true
+        availableLyricsSources = []
+        currentArtworkImage = nil
+
+        Task { [weak self] in
+            guard let self else { return }
+            let liked = await self.spotify.isTrackLiked(uri: track.uri)
+            if self.currentTrack?.uri == track.uri { self.isCurrentTrackLiked = liked }
+            if let coverURL = track.coverURL,
+               let (data, _) = try? await URLSession.shared.data(from: coverURL),
+               let img = UIImage(data: data),
+               self.currentTrack?.uri == track.uri {
+                self.currentArtworkImage = img
+                self.updateNowPlayingInfo()
+            }
+        }
+        if theme.animatedCoversEnabled {
+            canvasTask = Task { [weak self] in
+                guard let self else { return }
+                let media = await self.animatedCoverService.fetchAnimatedCover(for: track)
+                if !Task.isCancelled && self.currentTrack?.uri == track.uri {
+                    self.animatedCover = media
+                }
+            }
+        }
+        lyricsTask = Task { [weak self] in
+            guard let self else { return }
+            let srcs = await self.lyricsService.availableSources(for: track, geniusEnabled: self.theme.geniusLyricsEnabled)
+            guard !Task.isCancelled, self.currentTrack?.uri == track.uri else { return }
+            self.availableLyricsSources = srcs
+            let best = await self.lyricsService.fetchBest(
+                for: track,
+                wordSyncFirst: self.theme.wordByWordLyrics,
+                extraSources: self.theme.extraLyricsSources,
+                geniusEnabled: self.theme.geniusLyricsEnabled
+            )
+            guard !Task.isCancelled, self.currentTrack?.uri == track.uri else { return }
+            self.currentLyrics = best
+            self.isLyricsLoading = false
+        }
+    }
+
+    // MARK: - Pre-Cache (2–5 Upcoming Tracks) & Permanent Offline Downloads
+
+    private func audioCacheDir() -> URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ReveraAudioCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func dashFlacCacheDir() -> URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ReveraDashFlac", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func downloadsDir() -> URL {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func cachedAudioFileURL(forTrackId trackId: String, isLossless: Bool) -> URL? {
+        let fm = FileManager.default
+        let exts = isLossless ? ["flac"] : ["flac", "m4a", "mp3"]
+        for ext in exts {
+            let u = audioCacheDir().appendingPathComponent("\(trackId).\(ext)")
+            if fm.fileExists(atPath: u.path),
+               let sz = (try? fm.attributesOfItem(atPath: u.path))?[.size] as? Int64, sz > 32_768 {
+                return u
+            }
+        }
+        let dash = dashFlacCacheDir().appendingPathComponent("\(trackId).flac")
+        if fm.fileExists(atPath: dash.path),
+           let sz = (try? fm.attributesOfItem(atPath: dash.path))?[.size] as? Int64, sz > 32_768 {
+            return dash
+        }
+        return nil
+    }
+
+    public func downloadedFileURL(forTrackId trackId: String) -> URL? {
+        let dir = downloadsDir()
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
+        let tag = "[\(trackId)]"
+        return files.first { $0.lastPathComponent.contains(tag) && !$0.pathExtension.isEmpty && $0.pathExtension != "part" }
+    }
+
+    public func isTrackDownloaded(_ track: Track) -> Bool {
+        downloadedTrackIds.contains(track.spotifyId)
+    }
+
+    public func isTrackDownloading(_ track: Track) -> Bool {
+        downloadingTrackIds.contains(track.spotifyId)
+    }
+
+    private func refreshDownloadedTrackIds() {
+        let dir = downloadsDir()
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        var ids = Set<String>()
+        for f in files where f.pathExtension != "part" {
+            let name = f.deletingPathExtension().lastPathComponent
+            if let open = name.lastIndex(of: "["), let close = name.lastIndex(of: "]"), open < close {
+                let id = String(name[name.index(after: open)..<close])
+                if !id.isEmpty { ids.insert(id) }
+            }
+        }
+        downloadedTrackIds = ids
+    }
+
+    public func downloadTrack(_ track: Track) {
+        let trackId = track.spotifyId
+        guard !downloadedTrackIds.contains(trackId), !downloadingTrackIds.contains(trackId) else { return }
+        downloadingTrackIds.insert(trackId)
+        Task { [weak self] in
+            guard let self else { return }
+            defer { Task { @MainActor in self.downloadingTrackIds.remove(trackId) } }
+
+            let (candidates, _) = await self.resolver.resolveCandidates(track: track)
+            // Prefer lossless FLAC or direct M4A/MP3 (skip HLS .m3u8 playlists when downloading standalone offline file).
+            let downloadable = candidates.first(where: {
+                ($0.dashManifestBase64 != nil && !$0.dashManifestBase64!.isEmpty) ||
+                ($0.url != nil && !($0.mimeType?.lowercased().contains("mpegurl") == true) && $0.url?.pathExtension.lowercased() != "m3u8")
+            })
+            guard let desc = downloadable else { return }
+
+            let ext = desc.isLossless || desc.dashManifestBase64 != nil ? "flac" : "m4a"
+            let safeName = Self.sanitizeFilename("\(track.primaryArtist) - \(track.name)")
+            let dest = self.downloadsDir().appendingPathComponent("\(safeName) [\(trackId)].\(ext)")
+
+            do {
+                if let manifest = desc.dashManifestBase64, !manifest.isEmpty {
+                    let cachedDash = self.dashFlacCacheDir().appendingPathComponent("\(trackId).flac")
+                    let src = try await DashFlacRemuxer.remuxToFile(manifestRaw: manifest, headers: desc.headers, destinationURL: cachedDash)
+                    try? FileManager.default.removeItem(at: dest)
+                    try FileManager.default.copyItem(at: src, to: dest)
+                } else if let url = desc.url {
+                    try await self.downloadURL(url, headers: desc.headers, to: dest)
+                }
+                self.refreshDownloadedTrackIds()
+            } catch {
+                try? FileManager.default.removeItem(at: dest)
+            }
+        }
+    }
+
+    public func deleteDownload(for track: Track) {
+        if let url = downloadedFileURL(forTrackId: track.spotifyId) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        refreshDownloadedTrackIds()
+    }
+
+    public func clearAllAudioCaches() async {
+        await resolver.clearCache()
+        let fm = FileManager.default
+        for dir in [audioCacheDir(), dashFlacCacheDir()] {
+            if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for f in files { try? fm.removeItem(at: f) }
+            }
+        }
+        precachedTrackCount = 0
+    }
+
+    private func scheduleFullTrackBackgroundCache(for desc: AudioStreamDescriptor, trackId: String) {
+        guard desc.dashManifestBase64 == nil,
+              let url = desc.url,
+              !url.isFileURL,
+              desc.mimeType?.lowercased().contains("mpegurl") != true,
+              url.pathExtension.lowercased() != "m3u8",
+              url.host?.lowercased().contains("googlevideo.com") != true else { return }
+        if cachedAudioFileURL(forTrackId: trackId, isLossless: desc.isLossless) != nil { return }
+        let ext = desc.isLossless ? "flac" : "m4a"
+        let dest = audioCacheDir().appendingPathComponent("\(trackId).\(ext)")
+        let headers = desc.headers
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            try? await self.downloadURL(url, headers: headers, to: dest)
+            await MainActor.run { self.pruneAudioCacheIfNeeded() }
+        }
     }
 
     private func scheduleLookahead() {
-        guard currentIndex + 1 < queue.count else { return }
-        let nextTrack = queue[currentIndex + 1]
+        let upcomingIndices = upcomingTrackIndices(limit: precacheCount)
+        guard !upcomingIndices.isEmpty else { return }
+        let tracksToCache = upcomingIndices.compactMap { queue.indices.contains($0) ? queue[$0] : nil }
         lookaheadTask?.cancel()
         lookaheadTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled, let self else { return }
-            _ = await self.resolver.resolveCandidates(track: nextTrack)
+            var readyCount = 0
+            for upcoming in tracksToCache {
+                guard !Task.isCancelled else { return }
+                let (candidates, _) = await self.resolver.resolveCandidates(track: upcoming)
+                guard !Task.isCancelled, let best = candidates.first else { continue }
+                await self.precacheDescriptor(best, trackId: upcoming.spotifyId)
+                readyCount += 1
+                self.precachedTrackCount = readyCount
+            }
+            self.pruneAudioCacheIfNeeded()
         }
+    }
+
+    private func precacheDescriptor(_ desc: AudioStreamDescriptor, trackId: String) async {
+        if downloadedFileURL(forTrackId: trackId) != nil ||
+            cachedAudioFileURL(forTrackId: trackId, isLossless: desc.isLossless) != nil {
+            return
+        }
+        if let manifest = desc.dashManifestBase64, !manifest.isEmpty {
+            let dest = dashFlacCacheDir().appendingPathComponent("\(trackId).flac")
+            _ = try? await DashFlacRemuxer.remuxToFile(manifestRaw: manifest, headers: desc.headers, destinationURL: dest)
+            return
+        }
+        guard let url = desc.url,
+              !url.isFileURL,
+              desc.mimeType?.lowercased().contains("mpegurl") != true,
+              url.pathExtension.lowercased() != "m3u8",
+              url.host?.lowercased().contains("googlevideo.com") != true else { return }
+        let ext = desc.isLossless ? "flac" : "m4a"
+        let dest = audioCacheDir().appendingPathComponent("\(trackId).\(ext)")
+        try? await downloadURL(url, headers: desc.headers, to: dest)
+    }
+
+    private nonisolated func downloadURL(_ url: URL, headers: [String: String], to dest: URL) async throws {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 35
+        for (k, v) in headers {
+            let low = k.lowercased()
+            if ["host", "content-length", "connection", "transfer-encoding"].contains(low) { continue }
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let (tmpURL, resp) = try await URLSession.shared.download(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw NSError(domain: "ReveraDownload", code: code, userInfo: nil)
+        }
+        let fm = FileManager.default
+        let attrs = try fm.attributesOfItem(atPath: tmpURL.path)
+        let sz = (attrs[.size] as? Int64) ?? 0
+        guard sz > 32_768 && sz < 160_000_000 else {
+            try? fm.removeItem(at: tmpURL)
+            throw NSError(domain: "ReveraDownload", code: -1, userInfo: nil)
+        }
+        try? fm.removeItem(at: dest)
+        try fm.moveItem(at: tmpURL, to: dest)
+    }
+
+    private func pruneAudioCacheIfNeeded() {
+        let maxFiles = max(precacheCount + 3, 8)
+        let fm = FileManager.default
+        var entries: [(URL, Date)] = []
+        for dir in [audioCacheDir(), dashFlacCacheDir()] {
+            if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+                for f in files where !f.lastPathComponent.hasSuffix(".preview.flac") {
+                    let mod = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    entries.append((f, mod))
+                }
+            }
+        }
+        guard entries.count > maxFiles else { return }
+        let sorted = entries.sorted { $0.1 > $1.1 }
+        for (oldURL, _) in sorted.dropFirst(maxFiles) {
+            try? fm.removeItem(at: oldURL)
+        }
+    }
+
+    private static func sanitizeFilename(_ raw: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let cleaned = raw.components(separatedBy: invalid).joined(separator: " ")
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Track" : String(cleaned.prefix(80))
     }
 
     // MARK: - AVAudioSession & Now Playing
@@ -695,7 +1408,17 @@ public final class AudioPlayerEngine: ObservableObject {
         try? session.setActive(true)
     }
 
-    private func attachObservers() {
+    private func detachPlayerObservers(from oldPlayer: AVPlayer) {
+        if let obs = timeObserver {
+            oldPlayer.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        timeControlObs?.invalidate()
+        timeControlObs = nil
+    }
+
+    private func attachPlayerObservers() {
+        detachPlayerObservers(from: player)
         let interval = CMTime(seconds: 0.08, preferredTimescale: 1000)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor in
@@ -714,12 +1437,13 @@ public final class AudioPlayerEngine: ObservableObject {
                     }
                 }
                 self.refreshAccessLogBitrate()
+                self.maybeTriggerCrossfade()
             }
         }
 
         timeControlObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, p === self.player else { return }
                 switch p.timeControlStatus {
                 case .playing:
                     self.isPlaying = true
@@ -734,7 +1458,9 @@ public final class AudioPlayerEngine: ObservableObject {
                 self.updateNowPlayingInfo()
             }
         }
+    }
 
+    private func attachNotificationObservers() {
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: nil,

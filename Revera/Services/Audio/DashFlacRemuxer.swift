@@ -127,6 +127,36 @@ public enum DashFlacRemuxer {
         destinationURL: URL,
         session: URLSession = .shared
     ) async throws -> URL {
+        try await remuxProgressive(
+            manifestRaw: manifestRaw,
+            headers: headers,
+            initialSegmentCount: 0,
+            previewURL: nil,
+            destinationURL: destinationURL,
+            session: session,
+            onInitialReady: nil
+        )
+    }
+
+    /// Progressive DASH-FLAC remux: downloads only the first `initialSegmentCount` segments (~12–16s) to produce a
+    /// fast-start playable `.flac` preview via `onInitialReady`, then continues fetching remaining segments in the
+    /// background into `destinationURL` for seamless handoff to the complete track.
+    public static func remuxProgressive(
+        manifestRaw: String,
+        headers: [String: String],
+        initialSegmentCount: Int = 4,
+        previewURL: URL?,
+        destinationURL: URL,
+        session: URLSession = .shared,
+        onInitialReady: (@Sendable (URL) async -> Void)? = nil
+    ) async throws -> URL {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path),
+           let attrs = try? fm.attributesOfItem(atPath: destinationURL.path),
+           let sz = attrs[.size] as? Int64, sz > 32_768 {
+            return destinationURL
+        }
+
         guard let xml = decodeMPD(from: manifestRaw),
               let mpd = parseMPD(xml) else {
             throw DashFlacError.invalidManifest
@@ -135,40 +165,81 @@ public enum DashFlacRemuxer {
         guard let streamInfo = extractFlacStreamInfo(from: initData) else {
             throw DashFlacError.missingStreamInfo
         }
+        let flacHeader = buildFlacHeader(streamInfo: streamInfo)
 
-        let fm = FileManager.default
-        try? fm.removeItem(at: destinationURL)
-        fm.createFile(atPath: destinationURL.path, contents: nil)
-        let fh = try FileHandle(forWritingTo: destinationURL)
-        defer { try? fh.close() }
+        let partURL = destinationURL.appendingPathExtension("part")
+        try? fm.removeItem(at: partURL)
+        fm.createFile(atPath: partURL.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: partURL)
+        var finished = false
+        defer {
+            try? fh.close()
+            if !finished { try? fm.removeItem(at: partURL) }
+        }
 
-        try fh.write(contentsOf: buildFlacHeader(streamInfo: streamInfo))
+        try fh.write(contentsOf: flacHeader)
 
-        // Fetch segments in batches of 6 in parallel and write strictly in order.
         let numbers = Array(mpd.startNumber..<(mpd.startNumber + mpd.segmentCount))
-        let batchSize = 6
+        let canFastStart = initialSegmentCount > 0 && previewURL != nil && onInitialReady != nil && numbers.count > initialSegmentCount
         var idx = 0
-        while idx < numbers.count {
-            let batch = Array(numbers[idx..<min(idx + batchSize, numbers.count)])
-            let fetched: [(Int, Data)] = try await withThrowingTaskGroup(of: (Int, Data).self) { group in
-                for num in batch {
-                    let segURL = mpd.mediaTemplate.replacingOccurrences(of: "$Number$", with: String(num))
-                    group.addTask {
-                        let d = try await fetchBytes(urlString: segURL, headers: headers, session: session)
-                        return (num, d)
-                    }
+
+        if canFastStart, let previewURL, let onInitialReady {
+            let firstCount = min(initialSegmentCount, numbers.count)
+            let firstBatch = Array(numbers[0..<firstCount])
+            let fetched = try await fetchSegmentBatch(firstBatch, template: mpd.mediaTemplate, headers: headers, session: session)
+            var previewData = flacHeader
+            for (_, segData) in fetched {
+                let mdat = extractMdatPayloads(from: segData)
+                if !mdat.isEmpty {
+                    try fh.write(contentsOf: mdat)
+                    previewData.append(mdat)
                 }
-                var results: [(Int, Data)] = []
-                for try await item in group { results.append(item) }
-                return results.sorted { $0.0 < $1.0 }
             }
+            try? fm.removeItem(at: previewURL)
+            try previewData.write(to: previewURL, options: .atomic)
+            await onInitialReady(previewURL)
+            idx = firstCount
+        }
+
+        // Fetch remaining segments in parallel batches of 6 and write strictly in order.
+        let batchSize = 6
+        while idx < numbers.count {
+            try Task.checkCancellation()
+            let batch = Array(numbers[idx..<min(idx + batchSize, numbers.count)])
+            let fetched = try await fetchSegmentBatch(batch, template: mpd.mediaTemplate, headers: headers, session: session)
             for (_, segData) in fetched {
                 let mdat = extractMdatPayloads(from: segData)
                 if !mdat.isEmpty { try fh.write(contentsOf: mdat) }
             }
             idx += batchSize
         }
+
+        try fh.close()
+        try? fm.removeItem(at: destinationURL)
+        try fm.moveItem(at: partURL, to: destinationURL)
+        finished = true
+        if let previewURL { try? fm.removeItem(at: previewURL) }
         return destinationURL
+    }
+
+    private static func fetchSegmentBatch(
+        _ batch: [Int],
+        template: String,
+        headers: [String: String],
+        session: URLSession
+    ) async throws -> [(Int, Data)] {
+        try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            for num in batch {
+                let segURL = template.replacingOccurrences(of: "$Number$", with: String(num))
+                group.addTask {
+                    let d = try await fetchBytes(urlString: segURL, headers: headers, session: session)
+                    return (num, d)
+                }
+            }
+            var results: [(Int, Data)] = []
+            for try await item in group { results.append(item) }
+            return results.sorted { $0.0 < $1.0 }
+        }
     }
 
     private static func fetchBytes(urlString: String, headers: [String: String], session: URLSession) async throws -> Data {

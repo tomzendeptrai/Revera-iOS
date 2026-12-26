@@ -7,6 +7,7 @@ public struct SettingsView: View {
     @EnvironmentObject var theme: ThemeManager
     @EnvironmentObject var auth: SpotifyAuthManager
     @EnvironmentObject var lossless: LosslessSettings
+    @EnvironmentObject var player: AudioPlayerEngine
     @Environment(\.dismiss) private var dismiss
 
     public var body: some View {
@@ -55,14 +56,57 @@ public struct SettingsView: View {
                     }
                 }
 
-                Button("Clear Stream Cache") {
-                    Task { await app.resolver.clearCache() }
+                Button("Clear Audio & Stream Cache") {
+                    Task { await player.clearAllAudioCaches() }
                 }
                 .foregroundStyle(theme.accent)
             }
             .listRowBackground(Color.white.opacity(0.06))
 
-            Section("Display & Liquid Glass") {
+            Section("Playback") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label("Crossfade", systemImage: "waveform.path.ecg")
+                        Spacer()
+                        Text(player.crossfadeSeconds < 1 ? "Off" : "\(Int(player.crossfadeSeconds))s")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(theme.accent)
+                    }
+                    Slider(value: $player.crossfadeSeconds, in: 0...12, step: 1)
+                        .tint(theme.accent)
+                }
+
+                Stepper(value: $player.precacheCount, in: 2...5) {
+                    HStack {
+                        Label("Pre-cache Ahead", systemImage: "arrow.down.to.line.compact")
+                        Spacer()
+                        Text("\(player.precacheCount) songs")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(theme.accent)
+                    }
+                }
+
+                HStack {
+                    Label("Sleep Timer", systemImage: "moon.zzz")
+                    Spacer()
+                    Menu {
+                        Button("Off") { player.cancelSleepTimer() }
+                        ForEach([5, 10, 15, 30, 45, 60], id: \.self) { mins in
+                            Button("\(mins) minutes") { player.setSleepTimer(minutes: mins) }
+                        }
+                        Button("End of Track") { player.setSleepTimerEndOfTrack() }
+                    } label: {
+                        Text(player.sleepTimerLabel)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(player.isSleepTimerActive ? theme.accent : theme.muted)
+                    }
+                }
+
+                LabeledContent("Offline Downloads (Files App)", value: "\(player.downloadedTrackIds.count) songs")
+            }
+            .listRowBackground(Color.white.opacity(0.06))
+
+            Section("Display") {
                 Picker("Player Style", selection: $theme.lookMode) {
                     ForEach(LookMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
@@ -95,7 +139,7 @@ public struct SettingsView: View {
             .listRowBackground(Color.white.opacity(0.06))
 
             Section("About & License") {
-                LabeledContent("Version", value: "1.5.2 (Native iOS)")
+                LabeledContent("Version", value: "1.6.0 (Native iOS)")
                 VStack(alignment: .leading, spacing: 6) {
                     Text("GPL-3.0 Open Source")
                         .font(.caption.weight(.semibold))

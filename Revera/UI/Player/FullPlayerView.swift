@@ -241,15 +241,15 @@ public struct FullPlayerView: View {
             }
             .padding(.top, isOverlayPane ? 12 : 18)
 
-            // Shared Apple Music Capsule Volume Bar
+            // Shared Apple Music Capsule System Volume Bar (synced with iPhone hardware volume!)
             HStack(spacing: 12) {
                 Image(systemName: "speaker.fill")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.55))
                 AppleMusicCapsuleSlider(
                     value: Binding(
-                        get: { Double(player.volume) },
-                        set: { player.volume = Float($0) }
+                        get: { Double(player.systemVolume) },
+                        set: { player.setSystemVolume(Float($0)) }
                     ),
                     trackHeight: 6,
                     expandedHeight: 11
@@ -259,6 +259,7 @@ public struct FullPlayerView: View {
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.55))
             }
+            .background(SystemVolumeBridge().frame(width: 1, height: 1))
             .padding(.horizontal, 24)
             .padding(.top, isOverlayPane ? 14 : 20)
 
@@ -472,6 +473,77 @@ public struct FullPlayerView: View {
 
     private var overflowMenuButton: some View {
         Menu {
+            if let track = player.currentTrack {
+                if track.artists.count == 1, let artist = track.artists.first {
+                    Button {
+                        dismiss()
+                        app.navigate(to: .artist(uri: artist.uri, name: artist.name, imageURL: track.coverURL))
+                    } label: {
+                        Label("Go to Artist", systemImage: "person.wave.2")
+                    }
+                } else if track.artists.count > 1 {
+                    Menu {
+                        ForEach(track.artists) { artist in
+                            Button(artist.name) {
+                                dismiss()
+                                app.navigate(to: .artist(uri: artist.uri, name: artist.name, imageURL: track.coverURL))
+                            }
+                        }
+                    } label: {
+                        Label("Go to Artist", systemImage: "person.wave.2")
+                    }
+                }
+
+                if let album = track.album {
+                    Button {
+                        dismiss()
+                        app.navigate(to: .album(uri: album.uri, title: album.name, coverURL: album.coverURL ?? track.coverURL))
+                    } label: {
+                        Label("Go to Album", systemImage: "square.stack")
+                    }
+                }
+
+                if player.isTrackDownloaded(track) {
+                    Button(role: .destructive) { player.deleteDownload(for: track) } label: {
+                        Label("Remove Download", systemImage: "checkmark.circle.fill")
+                    }
+                } else {
+                    Button { player.downloadTrack(track) } label: {
+                        Label(
+                            player.isTrackDownloading(track) ? "Downloading..." : "Download Song",
+                            systemImage: "arrow.down.circle"
+                        )
+                    }
+                    .disabled(player.isTrackDownloading(track))
+                }
+            }
+
+            Divider()
+
+            Menu {
+                ForEach([5, 10, 15, 30, 45, 60], id: \.self) { mins in
+                    Button("\(mins) minutes") {
+                        player.setSleepTimer(minutes: mins)
+                    }
+                }
+                Button("End of Track") {
+                    player.setSleepTimerEndOfTrack()
+                }
+                if player.isSleepTimerActive {
+                    Divider()
+                    Button("Turn Off Sleep Timer", role: .destructive) {
+                        player.cancelSleepTimer()
+                    }
+                }
+            } label: {
+                Label(
+                    player.isSleepTimerActive ? "Sleep Timer (\(player.sleepTimerLabel))" : "Sleep Timer",
+                    systemImage: "moon.zzz"
+                )
+            }
+
+            Divider()
+
             Button { showQualitySheet = true } label: {
                 Label("Bitrate & Sound Quality", systemImage: "waveform.badge.magnifyingglass")
             }

@@ -4,6 +4,7 @@
 // - On iOS 16-18: Native Apple TabView with .ultraThinMaterial tab bar + floating glass mini-player above the system bar.
 
 import SwiftUI
+import UIKit
 
 public struct NativeTabShellView: View {
     @EnvironmentObject var app: AppState
@@ -26,6 +27,16 @@ public struct NativeTabShellView: View {
         #else
         legacyNativeTabView
         #endif
+    }
+
+    private func handlePendingDestination(_ dest: DetailDestination?) {
+        guard let dest else { return }
+        switch app.selectedTab {
+        case .home: homePath.append(dest)
+        case .library: libraryPath.append(dest)
+        case .search: searchPath.append(dest)
+        }
+        app.pendingDestination = nil
     }
 
     // MARK: - iOS 26+ Authentic Apple Liquid Glass TabView
@@ -58,6 +69,9 @@ public struct NativeTabShellView: View {
         .tabBarMinimizeBehavior(.onScrollDown)
         .tabViewBottomAccessory {
             LiquidGlassMiniPlayerAccessory()
+        }
+        .onChange(of: app.pendingDestination) { dest in
+            handlePendingDestination(dest)
         }
     }
     #endif
@@ -100,6 +114,9 @@ public struct NativeTabShellView: View {
                     .padding(.horizontal, 12)
                     .padding(.bottom, 56)
             }
+        }
+        .onChange(of: app.pendingDestination) { dest in
+            handlePendingDestination(dest)
         }
     }
 }
@@ -263,21 +280,78 @@ struct LegacyFloatingMiniPlayer: View {
     }
 }
 
-// MARK: - Shared Navigation Destinations
+// MARK: - Shared Navigation Destinations + Left-Edge Interactive Swipe Back
 
 extension View {
     func reveraDestinations(navPath: Binding<NavigationPath>) -> some View {
         self.navigationDestination(for: DetailDestination.self) { dest in
-            switch dest {
-            case .playlist(let uri, let title, let cover):
-                PlaylistDetailView(playlistUri: uri, initialTitle: title, initialCover: cover, isLikedSongs: false, navPath: navPath)
-            case .likedSongs:
-                PlaylistDetailView(playlistUri: "spotify:liked", initialTitle: "Liked Songs", initialCover: nil, isLikedSongs: true, navPath: navPath)
-            case .album(let uri, let title, let cover):
-                AlbumDetailView(albumUri: uri, initialTitle: title, initialCover: cover, navPath: navPath)
-            case .artist(let uri, let name, let img):
-                ArtistDetailView(artistUri: uri, initialName: name, initialImage: img, navPath: navPath)
+            Group {
+                switch dest {
+                case .playlist(let uri, let title, let cover):
+                    PlaylistDetailView(playlistUri: uri, initialTitle: title, initialCover: cover, isLikedSongs: false, navPath: navPath)
+                case .likedSongs:
+                    PlaylistDetailView(playlistUri: "spotify:liked", initialTitle: "Liked Songs", initialCover: nil, isLikedSongs: true, navPath: navPath)
+                case .album(let uri, let title, let cover):
+                    AlbumDetailView(albumUri: uri, initialTitle: title, initialCover: cover, navPath: navPath)
+                case .artist(let uri, let name, let img):
+                    ArtistDetailView(artistUri: uri, initialName: name, initialImage: img, navPath: navPath)
+                }
             }
+            .background(InteractivePopGestureEnabler())
+        }
+    }
+}
+
+/// Re-enables iOS native left-edge interactive swipe-back on pushed views whose navigation bar is hidden.
+private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIViewController(context: Context) -> HelperVC {
+        HelperVC(coordinator: context.coordinator)
+    }
+
+    func updateUIViewController(_ uiViewController: HelperVC, context: Context) {
+        uiViewController.applyPopGesture()
+    }
+
+    final class HelperVC: UIViewController {
+        let coordinator: Coordinator
+        init(coordinator: Coordinator) {
+            self.coordinator = coordinator
+            super.init(nibName: nil, bundle: nil)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            applyPopGesture()
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            applyPopGesture()
+        }
+
+        func applyPopGesture() {
+            guard let nav = navigationController else { return }
+            coordinator.navController = nav
+            nav.interactivePopGestureRecognizer?.isEnabled = true
+            nav.interactivePopGestureRecognizer?.delegate = coordinator
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var navController: UINavigationController?
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            (navController?.viewControllers.count ?? 0) > 1
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
         }
     }
 }

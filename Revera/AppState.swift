@@ -30,6 +30,7 @@ public final class AppState: ObservableObject {
     @Published public var openFullPlayerInLyrics: Bool = false
     @Published public var showSettings: Bool = false
     @Published public var showLogin: Bool = false
+    @Published public var pendingDestination: DetailDestination? = nil
 
     @Published public var profile: UserProfile?
     @Published public var homeFeed: HomeFeed?
@@ -106,6 +107,11 @@ public final class AppState: ObservableObject {
             libraryError = error.localizedDescription
         }
         isLoadingLibrary = false
+    }
+
+    public func navigate(to destination: DetailDestination) {
+        showFullPlayer = false
+        pendingDestination = destination
     }
 
     public func destination(for card: MediaCard) -> DetailDestination? {
