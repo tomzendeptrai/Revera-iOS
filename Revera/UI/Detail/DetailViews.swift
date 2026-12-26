@@ -264,10 +264,35 @@ public struct AlbumDetailView: View {
                                     .multilineTextAlignment(.center)
                                     .lineLimit(2)
 
-                                Text(album?.artistDisplay ?? "Album")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(theme.accent)
-                                    .lineLimit(1)
+                                if let artists = album?.artists.filter({ !$0.uri.isEmpty }), artists.count == 1, let artist = artists.first {
+                                    Button {
+                                        navPath.append(DetailDestination.artist(uri: artist.uri, name: artist.name, imageURL: activeCover))
+                                    } label: {
+                                        Text(album?.artistDisplay ?? artist.name)
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(theme.accent)
+                                            .lineLimit(1)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else if let artists = album?.artists.filter({ !$0.uri.isEmpty }), artists.count > 1 {
+                                    Menu {
+                                        ForEach(artists) { artist in
+                                            Button(artist.name) {
+                                                navPath.append(DetailDestination.artist(uri: artist.uri, name: artist.name, imageURL: activeCover))
+                                            }
+                                        }
+                                    } label: {
+                                        Text(album?.artistDisplay ?? "Album")
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(theme.accent)
+                                            .lineLimit(1)
+                                    }
+                                } else {
+                                    Text(album?.artistDisplay ?? "Album")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(theme.accent)
+                                        .lineLimit(1)
+                                }
 
                                 Text(albumMetaLine)
                                     .font(.system(size: 11, weight: .bold))

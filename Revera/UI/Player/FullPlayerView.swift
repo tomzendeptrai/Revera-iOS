@@ -175,10 +175,7 @@ public struct FullPlayerView: View {
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        Text(track.artistDisplay)
-                            .font(.system(size: 18, weight: .regular))
-                            .foregroundStyle(.white.opacity(0.70))
-                            .lineLimit(1)
+                        artistNameTrigger(for: track, font: .system(size: 18, weight: .regular), opacity: 0.72)
                     }
                     Spacer()
 
@@ -684,10 +681,7 @@ public struct FullPlayerView: View {
                         .font(.title3.weight(.bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    Text(track.artistDisplay)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .lineLimit(1)
+                    artistNameTrigger(for: track, font: .subheadline, opacity: 0.78)
                 }
                 Spacer()
                 Button { player.toggleLikeCurrentTrack() } label: {
@@ -762,6 +756,42 @@ public struct FullPlayerView: View {
             .padding(.horizontal, 24)
             .padding(.top, 16)
             .padding(.bottom, 18)
+        }
+    }
+
+    @ViewBuilder
+    private func artistNameTrigger(for track: Track, font: Font, opacity: Double) -> some View {
+        let validArtists = track.artists.filter { !$0.uri.isEmpty }
+        if validArtists.count == 1, let artist = validArtists.first {
+            Button {
+                dismiss()
+                app.navigate(to: .artist(uri: artist.uri, name: artist.name, imageURL: track.coverURL))
+            } label: {
+                Text(track.artistDisplay)
+                    .font(font)
+                    .foregroundStyle(.white.opacity(opacity))
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+        } else if validArtists.count > 1 {
+            Menu {
+                ForEach(validArtists) { artist in
+                    Button(artist.name) {
+                        dismiss()
+                        app.navigate(to: .artist(uri: artist.uri, name: artist.name, imageURL: track.coverURL))
+                    }
+                }
+            } label: {
+                Text(track.artistDisplay)
+                    .font(font)
+                    .foregroundStyle(.white.opacity(opacity))
+                    .lineLimit(1)
+            }
+        } else {
+            Text(track.artistDisplay)
+                .font(font)
+                .foregroundStyle(.white.opacity(opacity))
+                .lineLimit(1)
         }
     }
 
