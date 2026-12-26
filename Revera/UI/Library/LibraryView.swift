@@ -6,12 +6,14 @@ import SwiftUI
 public struct LibraryView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var theme: ThemeManager
+    @EnvironmentObject var player: AudioPlayerEngine
     @Binding var navPath: NavigationPath
 
     @State private var selectedFilter: String? = nil
 
     private let filters: [(label: String, id: String?)] = [
         ("All", nil),
+        ("Downloads", "Downloads"),
         ("Playlists", "Playlists"),
         ("Albums", "Albums"),
         ("Artists", "Artists")
@@ -27,7 +29,11 @@ public struct LibraryView: View {
                                 let active = selectedFilter == f.id
                                 Button {
                                     selectedFilter = f.id
-                                    Task { await app.loadLibrary(filter: f.id) }
+                                    if f.id != "Downloads" {
+                                        Task { await app.loadLibrary(filter: f.id) }
+                                    } else {
+                                        player.refreshDownloadedTrackIds()
+                                    }
                                 } label: {
                                     Text(f.label)
                                         .font(.subheadline.weight(.medium))
@@ -66,7 +72,92 @@ public struct LibraryView: View {
                     .buttonStyle(.plain)
                 }
 
-                if let err = app.libraryError, app.libraryItems.isEmpty {
+                if selectedFilter == nil || selectedFilter == "Downloads" {
+                    Button { navPath.append(DetailDestination.downloads) } label: {
+                        HStack(spacing: 12) {
+                            LinearGradient(
+                                colors: [Color(hex: "#0F9B8E"), Color(hex: "#1DB954")],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            .overlay(
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.system(size: 22, weight: .bold))
+                                    .foregroundStyle(.white)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .frame(width: 58, height: 58)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Downloads")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(theme.text)
+                                Text(downloadsSubtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(theme.muted)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(theme.muted.opacity(0.6))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if selectedFilter == "Downloads" {
+                    if player.downloadedTracks.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 34))
+                                .foregroundStyle(theme.muted)
+                            Text("Chưa có bài hát tải xuống")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(theme.text)
+                            Text("Bấm dấu ••• ở bất kỳ bài hát nào rồi chọn Download Song để nghe offline.")
+                                .font(.caption)
+                                .foregroundStyle(theme.muted)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 36)
+                    } else {
+                        LazyVStack(spacing: 12) {
+                            let allTracks = player.downloadedTracks.map(\.track)
+                            ForEach(player.downloadedTracks) { item in
+                                HStack(spacing: 12) {
+                                    ArtworkImage(url: item.track.coverURL, cornerRadius: 8)
+                                        .frame(width: 50, height: 50)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(item.track.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(player.currentTrack?.uri == item.track.uri ? theme.accent : theme.text)
+                                            .lineLimit(1)
+                                        Text("\(item.track.artistDisplay) · \(item.formatLabel) · \(item.formattedSize)")
+                                            .font(.caption)
+                                            .foregroundStyle(theme.muted)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        player.deleteDownload(trackId: item.track.spotifyId)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.red.opacity(0.85))
+                                            .frame(width: 32, height: 32)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    player.play(track: item.track, inQueue: allTracks, contextName: "Downloads")
+                                }
+                            }
+                        }
+                    }
+                } else if let err = app.libraryError, app.libraryItems.isEmpty {
                     VStack(spacing: 10) {
                         Text(err).font(.caption).foregroundStyle(theme.muted).multilineTextAlignment(.center)
                         Button("Retry") { Task { await app.loadLibrary(filter: selectedFilter) } }
@@ -125,6 +216,13 @@ public struct LibraryView: View {
             }
         }
         .refreshable { await app.loadLibrary(filter: selectedFilter) }
+    }
+
+    private var downloadsSubtitle: String {
+        let count = player.downloadedTracks.count
+        if count == 0 { return "On This iPhone · Offline" }
+        let mb = Double(player.totalDownloadedBytes) / 1_048_576.0
+        return String(format: "%d songs · %.1f MB · Offline", count, mb)
     }
 
     private func subtitleText(for item: LibraryItem) -> String {

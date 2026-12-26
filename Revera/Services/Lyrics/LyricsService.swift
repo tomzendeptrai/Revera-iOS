@@ -27,6 +27,75 @@ public actor LyricsService {
 
     public func clearCache() {
         memoryCache.removeAll()
+        let dir = lyricsCacheDir()
+        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for f in files { try? FileManager.default.removeItem(at: f) }
+        }
+    }
+
+    private func lyricsCacheDir() -> URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ReveraLyricsCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func offlineLyricsDir() -> URL {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("Downloads/.lyrics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func safeKey(for track: Track) -> String {
+        let raw = track.spotifyId.isEmpty ? track.uri : track.spotifyId
+        return raw.replacingOccurrences(of: ":", with: "_").replacingOccurrences(of: "/", with: "_")
+    }
+
+    private func loadCachedLyrics(for track: Track) -> Lyrics? {
+        if let mem = memoryCache[track.uri] { return mem }
+        let key = safeKey(for: track)
+        for dir in [offlineLyricsDir(), lyricsCacheDir()] {
+            let file = dir.appendingPathComponent("\(key).json")
+            if let data = try? Data(contentsOf: file),
+               let decoded = try? JSONDecoder().decode(Lyrics.self, from: data),
+               !decoded.isEmpty {
+                memoryCache[track.uri] = decoded
+                return decoded
+            }
+        }
+        return nil
+    }
+
+    private func storeCachedLyrics(_ lyrics: Lyrics, for track: Track, permanent: Bool = false) {
+        memoryCache[track.uri] = lyrics
+        let key = safeKey(for: track)
+        let dir = permanent ? offlineLyricsDir() : lyricsCacheDir()
+        let file = dir.appendingPathComponent("\(key).json")
+        if let data = try? JSONEncoder().encode(lyrics) {
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    public func saveLyricsForOffline(
+        track: Track,
+        wordSyncFirst: Bool,
+        extraSources: Bool,
+        geniusEnabled: Bool
+    ) async {
+        if let best = await fetchBest(
+            for: track,
+            wordSyncFirst: wordSyncFirst,
+            extraSources: extraSources,
+            geniusEnabled: geniusEnabled
+        ) {
+            storeCachedLyrics(best, for: track, permanent: true)
+        }
+    }
+
+    public func deleteOfflineLyrics(forTrackId trackId: String) {
+        let key = trackId.replacingOccurrences(of: ":", with: "_").replacingOccurrences(of: "/", with: "_")
+        try? FileManager.default.removeItem(at: offlineLyricsDir().appendingPathComponent("\(key).json"))
     }
 
     public func availableSources(for track: Track, geniusEnabled: Bool) async -> [LyricsSourceInfo] {
@@ -54,7 +123,7 @@ public actor LyricsService {
         extraSources: Bool,
         geniusEnabled: Bool
     ) async -> Lyrics? {
-        if let cached = memoryCache[track.uri] { return cached }
+        if let cached = loadCachedLyrics(for: track) { return cached }
 
         let asked = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let clean = LyricsParsers.cleanTitle(track.name)
@@ -72,29 +141,29 @@ public actor LyricsService {
 
             let sp = await spTask
             if let sp, sp.wordSynced {
-                memoryCache[track.uri] = sp
+                storeCachedLyrics(sp, for: track)
                 return sp
             }
 
             let wordCandidates: [Lyrics?] = await [amllTask, betterTask, plusTask, redTask, neWordsTask, kugouTask]
             if let bestWord = wordCandidates.compactMap({ $0 }).first(where: { $0.wordSynced }) {
                 let aligned = LyricsParsers.alignToSpotify(words: bestWord, spotify: sp) ?? sp ?? bestWord
-                memoryCache[track.uri] = aligned
+                storeCachedLyrics(aligned, for: track)
                 return aligned
             }
             if let sp {
-                memoryCache[track.uri] = sp
+                storeCachedLyrics(sp, for: track)
                 return sp
             }
         } else {
             if let sp = await spotify.spotifyColorLyrics(trackId: track.spotifyId) {
-                memoryCache[track.uri] = sp
+                storeCachedLyrics(sp, for: track)
                 return sp
             }
         }
 
         if let fallback = await lineFallbacks(track: track, extraSources: extraSources, geniusEnabled: geniusEnabled) {
-            memoryCache[track.uri] = fallback
+            storeCachedLyrics(fallback, for: track)
             return fallback
         }
         return nil

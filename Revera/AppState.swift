@@ -10,6 +10,7 @@ public enum AppTab: String, CaseIterable, Hashable {
 public enum DetailDestination: Hashable {
     case playlist(uri: String, title: String, coverURL: URL?)
     case likedSongs
+    case downloads
     case album(uri: String, title: String, coverURL: URL?)
     case artist(uri: String, name: String, imageURL: URL?)
 }

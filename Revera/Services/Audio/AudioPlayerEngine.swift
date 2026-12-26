@@ -20,6 +20,20 @@ public enum SleepTimerMode: Equatable {
     case endOfTrack
 }
 
+public struct DownloadedTrackItem: Codable, Hashable, Identifiable, Sendable {
+    public let track: Track
+    public let fileName: String
+    public let fileSizeBytes: Int64
+    public let formatLabel: String
+    public let downloadedAt: Date
+
+    public var id: String { track.spotifyId }
+
+    public var formattedSize: String {
+        String(format: "%.1f MB", Double(fileSizeBytes) / 1_048_576.0)
+    }
+}
+
 @MainActor
 public final class AudioPlayerEngine: ObservableObject {
     @Published public private(set) var currentTrack: Track?
@@ -73,10 +87,15 @@ public final class AudioPlayerEngine: ObservableObject {
     /// Sleep timer state & live remaining seconds.
     @Published public private(set) var sleepTimerMode: SleepTimerMode = .off
     @Published public private(set) var sleepTimerRemainingSeconds: Int = 0
-    /// Offline downloaded track IDs (persisted in Documents/Downloads).
+    /// Offline downloaded tracks (persisted in Documents/Downloads + index.json).
+    @Published public private(set) var downloadedTracks: [DownloadedTrackItem] = []
     @Published public private(set) var downloadedTrackIds: Set<String> = []
     @Published public private(set) var downloadingTrackIds: Set<String> = []
     @Published public private(set) var precachedTrackCount: Int = 0
+
+    public var totalDownloadedBytes: Int64 {
+        downloadedTracks.reduce(0) { $0 + $1.fileSizeBytes }
+    }
     @Published public private(set) var activeStream: AudioStreamDescriptor?
     @Published public private(set) var measuredBitrateKbps: Int?
     @Published public private(set) var measuredStreamBytes: Int64?
@@ -1219,18 +1238,80 @@ public final class AudioPlayerEngine: ObservableObject {
         downloadingTrackIds.contains(track.spotifyId)
     }
 
-    private func refreshDownloadedTrackIds() {
+    private func downloadsIndexURL() -> URL {
+        downloadsDir().appendingPathComponent("index.json")
+    }
+
+    public func refreshDownloadedTrackIds() {
         let dir = downloadsDir()
-        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .creationDateKey]) else {
+            downloadedTracks = []
+            downloadedTrackIds = []
+            return
+        }
+
+        let audioExts: Set<String> = ["flac", "m4a", "mp3", "wav", "aac"]
+        var indexedById: [String: DownloadedTrackItem] = [:]
+        if let data = try? Data(contentsOf: downloadsIndexURL()),
+           let saved = try? JSONDecoder().decode([DownloadedTrackItem].self, from: data) {
+            for item in saved { indexedById[item.track.spotifyId] = item }
+        }
+
+        var items: [DownloadedTrackItem] = []
         var ids = Set<String>()
-        for f in files where f.pathExtension != "part" {
-            let name = f.deletingPathExtension().lastPathComponent
-            if let open = name.lastIndex(of: "["), let close = name.lastIndex(of: "]"), open < close {
-                let id = String(name[name.index(after: open)..<close])
-                if !id.isEmpty { ids.insert(id) }
+        for f in files where audioExts.contains(f.pathExtension.lowercased()) {
+            let stem = f.deletingPathExtension().lastPathComponent
+            guard let open = stem.lastIndex(of: "["), let close = stem.lastIndex(of: "]"), open < close else { continue }
+            let id = String(stem[stem.index(after: open)..<close])
+            guard !id.isEmpty else { continue }
+            ids.insert(id)
+
+            let vals = try? f.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
+            let size = Int64(vals?.fileSize ?? 0)
+            let created = vals?.creationDate ?? Date()
+            let fmt = f.pathExtension.uppercased()
+
+            if let existing = indexedById[id] {
+                items.append(DownloadedTrackItem(
+                    track: existing.track,
+                    fileName: f.lastPathComponent,
+                    fileSizeBytes: size > 0 ? size : existing.fileSizeBytes,
+                    formatLabel: existing.formatLabel.isEmpty ? fmt : existing.formatLabel,
+                    downloadedAt: existing.downloadedAt
+                ))
+            } else {
+                // Reconstruct track metadata for files downloaded before index.json existed.
+                let prefix = String(stem[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let parts = prefix.components(separatedBy: " - ")
+                let artistName = parts.count >= 2 ? parts[0] : "Unknown Artist"
+                let title = parts.count >= 2 ? parts.dropFirst().joined(separator: " - ") : (prefix.isEmpty ? id : prefix)
+                let reconstructed = Track(
+                    uri: "spotify:track:\(id)",
+                    name: title,
+                    durationMs: 0,
+                    artists: [ArtistRef(uri: "", name: artistName)]
+                )
+                items.append(DownloadedTrackItem(
+                    track: reconstructed,
+                    fileName: f.lastPathComponent,
+                    fileSizeBytes: size,
+                    formatLabel: fmt,
+                    downloadedAt: created
+                ))
             }
         }
+
+        items.sort { $0.downloadedAt > $1.downloadedAt }
+        downloadedTracks = items
         downloadedTrackIds = ids
+        persistDownloadsIndex(items)
+    }
+
+    private func persistDownloadsIndex(_ items: [DownloadedTrackItem]) {
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: downloadsIndexURL(), options: .atomic)
+        }
     }
 
     public func downloadTrack(_ track: Track) {
@@ -1262,7 +1343,30 @@ public final class AudioPlayerEngine: ObservableObject {
                 } else if let url = desc.url {
                     try await self.downloadURL(url, headers: desc.headers, to: dest)
                 }
+                let size = ((try? FileManager.default.attributesOfItem(atPath: dest.path))?[.size] as? Int64) ?? 0
+                let fmt = desc.isLossless || ext == "flac" ? (desc.bitDepth.map { "FLAC \($0)-bit" } ?? "FLAC") : "M4A"
+                let entry = DownloadedTrackItem(
+                    track: track,
+                    fileName: dest.lastPathComponent,
+                    fileSizeBytes: size,
+                    formatLabel: fmt,
+                    downloadedAt: Date()
+                )
+                var current = self.downloadedTracks.filter { $0.track.spotifyId != trackId }
+                current.insert(entry, at: 0)
+                self.persistDownloadsIndex(current)
                 self.refreshDownloadedTrackIds()
+
+                // Also save synced lyrics permanently so downloaded songs display lyrics offline!
+                let wordSync = self.theme.wordByWordLyrics
+                let extra = self.theme.extraLyricsSources
+                let genius = self.theme.geniusLyricsEnabled
+                await self.lyricsService.saveLyricsForOffline(
+                    track: track,
+                    wordSyncFirst: wordSync,
+                    extraSources: extra,
+                    geniusEnabled: genius
+                )
             } catch {
                 try? FileManager.default.removeItem(at: dest)
             }
@@ -1270,14 +1374,32 @@ public final class AudioPlayerEngine: ObservableObject {
     }
 
     public func deleteDownload(for track: Track) {
-        if let url = downloadedFileURL(forTrackId: track.spotifyId) {
+        deleteDownload(trackId: track.spotifyId)
+    }
+
+    public func deleteDownload(trackId: String) {
+        if let url = downloadedFileURL(forTrackId: trackId) {
             try? FileManager.default.removeItem(at: url)
         }
+        let updated = downloadedTracks.filter { $0.track.spotifyId != trackId }
+        persistDownloadsIndex(updated)
         refreshDownloadedTrackIds()
+        Task { await self.lyricsService.deleteOfflineLyrics(forTrackId: trackId) }
+    }
+
+    public func deleteAllDownloads() {
+        let fm = FileManager.default
+        let dir = downloadsDir()
+        if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for f in files { try? fm.removeItem(at: f) }
+        }
+        downloadedTracks = []
+        downloadedTrackIds = []
     }
 
     public func clearAllAudioCaches() async {
         await resolver.clearCache()
+        await lyricsService.clearCache()
         let fm = FileManager.default
         for dir in [audioCacheDir(), dashFlacCacheDir()] {
             if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
@@ -1309,6 +1431,9 @@ public final class AudioPlayerEngine: ObservableObject {
         let upcomingIndices = upcomingTrackIndices(limit: precacheCount)
         guard !upcomingIndices.isEmpty else { return }
         let tracksToCache = upcomingIndices.compactMap { queue.indices.contains($0) ? queue[$0] : nil }
+        let wordSync = theme.wordByWordLyrics
+        let extraLyrics = theme.extraLyricsSources
+        let geniusLyrics = theme.geniusLyricsEnabled
         lookaheadTask?.cancel()
         lookaheadTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -1316,9 +1441,20 @@ public final class AudioPlayerEngine: ObservableObject {
             var readyCount = 0
             for upcoming in tracksToCache {
                 guard !Task.isCancelled else { return }
-                let (candidates, _) = await self.resolver.resolveCandidates(track: upcoming)
-                guard !Task.isCancelled, let best = candidates.first else { continue }
-                await self.precacheDescriptor(best, trackId: upcoming.spotifyId)
+                // Pre-cache both audio stream and synced word-by-word lyrics concurrently so next song starts 100% synced in 0ms!
+                async let audioPair = self.resolver.resolveCandidates(track: upcoming)
+                async let lyricWarm = self.lyricsService.fetchBest(
+                    for: upcoming,
+                    wordSyncFirst: wordSync,
+                    extraSources: extraLyrics,
+                    geniusEnabled: geniusLyrics
+                )
+                let (candidates, _) = await audioPair
+                _ = await lyricWarm
+                guard !Task.isCancelled else { return }
+                if let best = candidates.first {
+                    await self.precacheDescriptor(best, trackId: upcoming.spotifyId)
+                }
                 readyCount += 1
                 self.precachedTrackCount = readyCount
             }

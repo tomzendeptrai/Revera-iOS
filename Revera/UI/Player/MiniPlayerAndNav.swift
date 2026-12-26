@@ -291,6 +291,8 @@ extension View {
                     PlaylistDetailView(playlistUri: uri, initialTitle: title, initialCover: cover, isLikedSongs: false, navPath: navPath)
                 case .likedSongs:
                     PlaylistDetailView(playlistUri: "spotify:liked", initialTitle: "Liked Songs", initialCover: nil, isLikedSongs: true, navPath: navPath)
+                case .downloads:
+                    DownloadsDetailView(navPath: navPath)
                 case .album(let uri, let title, let cover):
                     AlbumDetailView(albumUri: uri, initialTitle: title, initialCover: cover, navPath: navPath)
                 case .artist(let uri, let name, let img):

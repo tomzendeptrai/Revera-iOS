@@ -18,6 +18,7 @@ public struct FullPlayerView: View {
     @State private var showQueue: Bool = false
     @State private var showQualitySheet: Bool = false
     @State private var showLyricsSourceSheet: Bool = false
+    @State private var showSleepTimerSheet: Bool = false
     @State private var isScrubbing: Bool = false
     @State private var scrubFraction: Double = 0
 
@@ -62,6 +63,13 @@ public struct FullPlayerView: View {
             LyricsSourcePickerSheet()
                 .environmentObject(player)
                 .environmentObject(theme)
+                .reveraSheetMaterial()
+        }
+        .sheet(isPresented: $showSleepTimerSheet) {
+            SleepTimerSheetView()
+                .environmentObject(theme)
+                .environmentObject(player)
+                .presentationDetents([.medium, .large])
                 .reveraSheetMaterial()
         }
     }
@@ -520,21 +528,8 @@ public struct FullPlayerView: View {
 
             Divider()
 
-            Menu {
-                ForEach([5, 10, 15, 30, 45, 60], id: \.self) { mins in
-                    Button("\(mins) minutes") {
-                        player.setSleepTimer(minutes: mins)
-                    }
-                }
-                Button("End of Track") {
-                    player.setSleepTimerEndOfTrack()
-                }
-                if player.isSleepTimerActive {
-                    Divider()
-                    Button("Turn Off Sleep Timer", role: .destructive) {
-                        player.cancelSleepTimer()
-                    }
-                }
+            Button {
+                showSleepTimerSheet = true
             } label: {
                 Label(
                     player.isSleepTimerActive ? "Sleep Timer (\(player.sleepTimerLabel))" : "Sleep Timer",
@@ -904,5 +899,144 @@ struct SoundQualitySheetView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Sleep Timer Sheet (Interactive Slider 1–120 min + End of Track)
+
+public struct SleepTimerSheetView: View {
+    @EnvironmentObject var theme: ThemeManager
+    @EnvironmentObject var player: AudioPlayerEngine
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedMinutes: Double = 30
+
+    private let presets: [Int] = [5, 15, 30, 45, 60]
+
+    public init() {}
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                VStack(spacing: 6) {
+                    if player.isSleepTimerActive {
+                        Label(
+                            player.sleepTimerMode == .endOfTrack
+                                ? "Stopping at End of Track"
+                                : "Stopping in \(player.sleepTimerLabel)",
+                            systemImage: "moon.zzz.fill"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(theme.accent.opacity(0.16), in: Capsule())
+                    }
+
+                    Text(formattedMinutes(Int(selectedMinutes)))
+                        .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.white)
+                }
+                .padding(.top, 8)
+
+                VStack(spacing: 8) {
+                    Slider(value: $selectedMinutes, in: 1...120, step: 1)
+                        .tint(theme.accent)
+                    HStack {
+                        Text("1 min")
+                        Spacer()
+                        Text("60 min")
+                        Spacer()
+                        Text("120 min")
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.55))
+                }
+                .padding(.horizontal, 24)
+
+                HStack(spacing: 8) {
+                    ForEach(presets, id: \.self) { m in
+                        let isSelected = Int(selectedMinutes) == m
+                        Button {
+                            selectedMinutes = Double(m)
+                        } label: {
+                            Text("\(m)m")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(isSelected ? .black : .white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(
+                                    Capsule().fill(isSelected ? Color.white : Color.white.opacity(0.12))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 24)
+
+                VStack(spacing: 10) {
+                    Button {
+                        player.setSleepTimer(minutes: Int(selectedMinutes))
+                        dismiss()
+                    } label: {
+                        Text("Start Sleep Timer (\(formattedMinutes(Int(selectedMinutes))))")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(Color.white, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        player.setSleepTimerEndOfTrack()
+                        dismiss()
+                    } label: {
+                        Label("Stop at End of Track", systemImage: "stop.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    if player.isSleepTimerActive {
+                        Button(role: .destructive) {
+                            player.cancelSleepTimer()
+                            dismiss()
+                        } label: {
+                            Text("Turn Off Sleep Timer")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                    }
+                }
+                .padding(.horizontal, 24)
+
+                Spacer()
+            }
+            .navigationTitle("Sleep Timer")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                if case .countdown = player.sleepTimerMode, player.sleepTimerRemainingSeconds >= 60 {
+                    selectedMinutes = min(120, max(1, Double((player.sleepTimerRemainingSeconds + 30) / 60)))
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func formattedMinutes(_ mins: Int) -> String {
+        if mins < 60 { return "\(mins) min" }
+        let h = mins / 60
+        let m = mins % 60
+        return m == 0 ? "\(h)h" : "\(h)h \(m)m"
     }
 }

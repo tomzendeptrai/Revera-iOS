@@ -609,3 +609,236 @@ private extension View {
         }
     }
 }
+
+// MARK: - Downloaded Songs Manager View (Offline Playback & Storage Management)
+
+public struct DownloadsDetailView: View {
+    @EnvironmentObject var app: AppState
+    @EnvironmentObject var theme: ThemeManager
+    @EnvironmentObject var player: AudioPlayerEngine
+    @Environment(\.dismiss) private var dismiss
+    @Binding var navPath: NavigationPath
+
+    @State private var confirmClearAll: Bool = false
+
+    public init(navPath: Binding<NavigationPath>) {
+        self._navPath = navPath
+    }
+
+    private var totalMBString: String {
+        String(format: "%.1f MB", Double(player.totalDownloadedBytes) / 1_048_576.0)
+    }
+
+    public var body: some View {
+        ZStack(alignment: .top) {
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 0) {
+                    ZStack(alignment: .bottom) {
+                        LinearGradient(
+                            colors: [Color(hex: "#0F9B8E").opacity(0.45), theme.background],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 360)
+
+                        VStack(spacing: 12) {
+                            Spacer().frame(height: 52)
+
+                            LinearGradient(
+                                colors: [Color(hex: "#0F9B8E"), Color(hex: "#1DB954")],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            .overlay(
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.system(size: 64, weight: .bold))
+                                    .foregroundStyle(.white)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .frame(width: 196, height: 196)
+                            .shadow(color: .black.opacity(0.42), radius: 20, y: 10)
+
+                            VStack(spacing: 4) {
+                                Text("Downloads")
+                                    .font(.system(size: 24, weight: .bold))
+                                    .foregroundStyle(.white)
+                                Text("On This iPhone")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(theme.accent)
+                                Text("\(player.downloadedTracks.count) SONGS · \(totalMBString) · OFFLINE")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .tracking(0.6)
+                                    .foregroundStyle(.white.opacity(0.58))
+                            }
+
+                            if !player.downloadedTracks.isEmpty {
+                                let allTracks = player.downloadedTracks.map(\.track)
+                                ReveraGlassGroup(spacing: 16) {
+                                    HStack(spacing: 16) {
+                                        Button {
+                                            guard let pick = allTracks.randomElement() else { return }
+                                            player.shuffle = true
+                                            player.play(track: pick, inQueue: allTracks, contextName: "Downloads")
+                                        } label: {
+                                            Image(systemName: "shuffle")
+                                                .font(.system(size: 16, weight: .bold))
+                                                .foregroundStyle(.white)
+                                                .frame(width: 46, height: 46)
+                                                .reveraGlassCircle(interactive: true)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            guard let first = allTracks.first else { return }
+                                            player.shuffle = false
+                                            player.play(track: first, inQueue: allTracks, contextName: "Downloads")
+                                        } label: {
+                                            HStack(spacing: 7) {
+                                                Image(systemName: "play.fill")
+                                                    .font(.system(size: 15, weight: .bold))
+                                                Text("Play")
+                                                    .font(.system(size: 16, weight: .bold))
+                                            }
+                                            .foregroundStyle(.black)
+                                            .frame(width: 154, height: 46)
+                                            .background(Color.white, in: Capsule())
+                                            .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            confirmClearAll = true
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 15, weight: .bold))
+                                                .foregroundStyle(.red.opacity(0.92))
+                                                .frame(width: 46, height: 46)
+                                                .reveraGlassCircle(interactive: true)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.top, 4)
+                            }
+                        }
+                        .padding(.bottom, 18)
+                    }
+
+                    if player.downloadedTracks.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 40))
+                                .foregroundStyle(theme.muted)
+                            Text("Chưa có nhạc tải xuống")
+                                .font(.headline)
+                                .foregroundStyle(theme.text)
+                            Text("Mở menu ••• trên màn hình phát nhạc hoặc ở bất kỳ bài hát nào rồi chọn Download Song để lưu nghe offline.")
+                                .font(.subheadline)
+                                .foregroundStyle(theme.muted)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 28)
+                        }
+                        .padding(.vertical, 48)
+                    } else {
+                        let allTracks = player.downloadedTracks.map(\.track)
+                        LazyVStack(spacing: 0) {
+                            ForEach(player.downloadedTracks) { item in
+                                VStack(spacing: 0) {
+                                    HStack(spacing: 12) {
+                                        ArtworkImage(url: item.track.coverURL, cornerRadius: 7)
+                                            .frame(width: 48, height: 48)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(item.track.name)
+                                                .font(.subheadline.weight(player.currentTrack?.uri == item.track.uri ? .semibold : .medium))
+                                                .foregroundStyle(player.currentTrack?.uri == item.track.uri ? theme.accent : theme.text)
+                                                .lineLimit(1)
+                                            Text("\(item.track.artistDisplay) · \(item.formatLabel) · \(item.formattedSize)")
+                                                .font(.caption)
+                                                .foregroundStyle(theme.muted)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Menu {
+                                            Button { player.playNext(item.track) } label: {
+                                                Label("Play Next", systemImage: "text.insert")
+                                            }
+                                            if let artist = item.track.artists.first, !artist.uri.isEmpty {
+                                                Button {
+                                                    app.navigate(to: .artist(uri: artist.uri, name: artist.name, imageURL: item.track.coverURL))
+                                                } label: {
+                                                    Label("Go to Artist", systemImage: "person.wave.2")
+                                                }
+                                            }
+                                            if let album = item.track.album, !album.uri.isEmpty {
+                                                Button {
+                                                    app.navigate(to: .album(uri: album.uri, title: album.name, coverURL: album.coverURL ?? item.track.coverURL))
+                                                } label: {
+                                                    Label("Go to Album", systemImage: "square.stack")
+                                                }
+                                            }
+                                            Divider()
+                                            Button(role: .destructive) {
+                                                player.deleteDownload(trackId: item.track.spotifyId)
+                                            } label: {
+                                                Label("Delete from Device", systemImage: "trash")
+                                            }
+                                        } label: {
+                                            Image(systemName: "ellipsis")
+                                                .foregroundStyle(theme.muted)
+                                                .frame(width: 32, height: 32)
+                                        }
+                                    }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        player.play(track: item.track, inQueue: allTracks, contextName: "Downloads")
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 9)
+
+                                    Divider()
+                                        .overlay(Color.white.opacity(0.08))
+                                        .padding(.leading, 76)
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+                .padding(.bottom, 120)
+            }
+
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .reveraGlassCircle(interactive: true)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button { player.refreshDownloadedTrackIds() } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .reveraGlassCircle(interactive: true)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+        }
+        .background(theme.background.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear { player.refreshDownloadedTrackIds() }
+        .alert("Xóa toàn bộ nhạc tải xuống?", isPresented: $confirmClearAll) {
+            Button("Hủy", role: .cancel) {}
+            Button("Xóa tất cả", role: .destructive) { player.deleteAllDownloads() }
+        } message: {
+            Text("Sẽ xóa \(player.downloadedTracks.count) bài hát (\(totalMBString)) khỏi máy iPhone.")
+        }
+    }
+}

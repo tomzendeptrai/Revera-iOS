@@ -9,6 +9,7 @@ public struct SettingsView: View {
     @EnvironmentObject var lossless: LosslessSettings
     @EnvironmentObject var player: AudioPlayerEngine
     @Environment(\.dismiss) private var dismiss
+    @State private var showSleepTimerSheet: Bool = false
 
     public var body: some View {
         List {
@@ -86,23 +87,23 @@ public struct SettingsView: View {
                     }
                 }
 
-                HStack {
-                    Label("Sleep Timer", systemImage: "moon.zzz")
-                    Spacer()
-                    Menu {
-                        Button("Off") { player.cancelSleepTimer() }
-                        ForEach([5, 10, 15, 30, 45, 60], id: \.self) { mins in
-                            Button("\(mins) minutes") { player.setSleepTimer(minutes: mins) }
-                        }
-                        Button("End of Track") { player.setSleepTimerEndOfTrack() }
-                    } label: {
+                Button {
+                    showSleepTimerSheet = true
+                } label: {
+                    HStack {
+                        Label("Sleep Timer", systemImage: "moon.zzz")
+                            .foregroundStyle(theme.text)
+                        Spacer()
                         Text(player.sleepTimerLabel)
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(player.isSleepTimerActive ? theme.accent : theme.muted)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.muted.opacity(0.6))
                     }
                 }
 
-                LabeledContent("Offline Downloads (Files App)", value: "\(player.downloadedTrackIds.count) songs")
+                LabeledContent("Offline Downloads (Library & Files)", value: "\(player.downloadedTracks.count) songs")
             }
             .listRowBackground(Color.white.opacity(0.06))
 
@@ -139,7 +140,7 @@ public struct SettingsView: View {
             .listRowBackground(Color.white.opacity(0.06))
 
             Section("About & License") {
-                LabeledContent("Version", value: "1.6.0 (Native iOS)")
+                LabeledContent("Version", value: "1.6.1 (Native iOS)")
                 VStack(alignment: .leading, spacing: 6) {
                     Text("GPL-3.0 Open Source")
                         .font(.caption.weight(.semibold))
@@ -158,6 +159,13 @@ public struct SettingsView: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Done") { dismiss() }
             }
+        }
+        .sheet(isPresented: $showSleepTimerSheet) {
+            SleepTimerSheetView()
+                .environmentObject(theme)
+                .environmentObject(player)
+                .presentationDetents([.medium, .large])
+                .reveraSheetMaterial()
         }
     }
 }
