@@ -545,7 +545,8 @@ public struct AppleMusicInlineLyricsScroll: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture {
                                     if lyrics.synced {
-                                        player.seek(to: TimeInterval(line.timeMs) / 1000.0)
+                                        let targetMs = line.words?.first?.startMs ?? line.timeMs
+                                        player.seek(to: TimeInterval(max(0, targetMs)) / 1000.0)
                                     }
                                 }
                             }

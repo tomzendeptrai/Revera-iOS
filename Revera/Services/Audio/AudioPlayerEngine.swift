@@ -141,6 +141,8 @@ public final class AudioPlayerEngine: ObservableObject {
     private var bitrateTask: Task<Void, Never>?
     private var lookaheadTask: Task<Void, Never>?
     private var isCrossfading: Bool = false
+    private var isSeeking: Bool = false
+    private var seekGeneration: Int = 0
     private var currentArtworkImage: UIImage?
     private var clockAnchorTrackTime: TimeInterval = 0
     private var clockAnchorWallDate: Date = Date()
@@ -157,7 +159,7 @@ public final class AudioPlayerEngine: ObservableObject {
         self.lyricsService = lyricsService
         self.spotify = spotify
         self.theme = theme
-        self.player.automaticallyWaitsToMinimizeStalling = false
+        self.player.automaticallyWaitsToMinimizeStalling = true
 
         configureAudioSession()
         configureRemoteCommands()
@@ -181,10 +183,16 @@ public final class AudioPlayerEngine: ObservableObject {
     // MARK: - 60fps Smooth Playhead & Bitrate Formatting
 
     public func smoothCurrentTime(at date: Date = Date()) -> TimeInterval {
-        guard isPlaying, !isLoading, player.timeControlStatus == .playing else {
+        if isSeeking { return currentTime }
+        guard isPlaying, !isLoading, player.timeControlStatus == .playing, player.rate > 0 else {
             return currentTime
         }
-        let delta = max(0, min(0.35, date.timeIntervalSince(clockAnchorWallDate)))
+        // Read AVPlayer's hardware-locked audio output clock directly so lyrics never drift after seeking.
+        let live = player.currentTime().seconds
+        if live.isFinite && live >= 0 {
+            return min(max(duration, live), live)
+        }
+        let delta = max(0, min(0.25, date.timeIntervalSince(clockAnchorWallDate)))
         return min(max(duration, 1), max(0, clockAnchorTrackTime + delta))
     }
 
@@ -301,14 +309,67 @@ public final class AudioPlayerEngine: ObservableObject {
     public func seek(to seconds: TimeInterval) {
         cancelCrossfade()
         let clamped = max(0, min(seconds, max(duration, 0)))
+        seekGeneration += 1
+        let gen = seekGeneration
+        isSeeking = true
         currentTime = clamped
         clockAnchorTrackTime = clamped
         clockAnchorWallDate = Date()
-        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+
+        // If a remote HTTP stream already finished caching locally in background, upgrade to the local file
+        // before seeking so CoreAudio seeks sample-accurately with zero HTTP Range drift!
+        if let track = currentTrack,
+           let currentAsset = player.currentItem?.asset as? AVURLAsset,
+           !currentAsset.url.isFileURL,
+           let localURL = downloadedFileURL(forTrackId: track.spotifyId)
+               ?? cachedAudioFileURL(forTrackId: track.spotifyId, isLossless: activeStream?.isLossless ?? false) {
+            let wasPlaying = isPlaying
+            let localItem = makePrecisePlayerItem(url: localURL)
+            itemStatusObs?.invalidate()
+            itemStatusObs = localItem.observe(\.status, options: [.new]) { [weak self] obs, _ in
+                Task { @MainActor in
+                    guard let self, self.player.currentItem === obs else { return }
+                    switch obs.status {
+                    case .readyToPlay:
+                        self.performPreciseSeek(to: clamped, generation: gen, resumePlaying: wasPlaying)
+                    case .failed:
+                        if self.seekGeneration == gen { self.isSeeking = false }
+                    default:
+                        break
+                    }
+                }
+            }
+            player.replaceCurrentItem(with: localItem)
+            player.volume = 1.0
+            if let desc = activeStream {
+                startBitrateMeasurement(for: desc, item: localItem, track: track)
+            }
+            return
+        }
+
+        performPreciseSeek(to: clamped, generation: gen, resumePlaying: nil)
+    }
+
+    private func performPreciseSeek(to target: TimeInterval, generation: Int, resumePlaying: Bool?) {
+        let cmTarget = CMTime(seconds: target, preferredTimescale: 1000)
+        player.seek(to: cmTarget, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor in
-                guard let self else { return }
-                self.clockAnchorTrackTime = self.player.currentTime().seconds.isFinite ? self.player.currentTime().seconds : clamped
+                guard let self, self.seekGeneration == generation else { return }
+                let actual = self.player.currentTime().seconds
+                let synced = (finished && actual.isFinite && actual >= 0) ? actual : target
+                self.currentTime = synced
+                self.clockAnchorTrackTime = synced
                 self.clockAnchorWallDate = Date()
+                self.isSeeking = false
+                if let resumePlaying {
+                    if resumePlaying {
+                        self.player.play()
+                        self.isPlaying = true
+                    } else {
+                        self.player.pause()
+                        self.isPlaying = false
+                    }
+                }
                 self.updateNowPlayingInfo()
             }
         }
@@ -575,6 +636,8 @@ public final class AudioPlayerEngine: ObservableObject {
 
         currentTrack = track
         currentTime = 0
+        isSeeking = false
+        seekGeneration += 1
         clockAnchorTrackTime = 0
         clockAnchorWallDate = Date()
         duration = max(track.durationSeconds, 1)
@@ -863,6 +926,19 @@ public final class AudioPlayerEngine: ObservableObject {
         }
     }
 
+    private func makePrecisePlayerItem(url: URL, headers: [String: String] = [:]) -> AVPlayerItem {
+        var opts: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+        if !headers.isEmpty {
+            opts["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        }
+        let asset = AVURLAsset(url: url, options: opts)
+        let item = AVPlayerItem(asset: asset)
+        if !url.isFileURL {
+            item.preferredForwardBufferDuration = 2.5
+        }
+        return item
+    }
+
     private func preparePlayerItem(
         for desc: AudioStreamDescriptor,
         trackId: String,
@@ -870,10 +946,10 @@ public final class AudioPlayerEngine: ObservableObject {
     ) async throws -> (AVPlayerItem, ChunkedStreamLoader?) {
         // 0. Instant local playback from Permanent Downloads or Pre-cache!
         if let localDownload = downloadedFileURL(forTrackId: trackId) {
-            return (AVPlayerItem(url: localDownload), nil)
+            return (makePrecisePlayerItem(url: localDownload), nil)
         }
         if let cachedFile = cachedAudioFileURL(forTrackId: trackId, isLossless: desc.isLossless) {
-            return (AVPlayerItem(url: cachedFile), nil)
+            return (makePrecisePlayerItem(url: cachedFile), nil)
         }
 
         // 1. Tidal / Hi-Res MPEG-DASH fMP4-FLAC manifest -> fast-start first 4 segments (~12s) immediately,
@@ -883,7 +959,7 @@ public final class AudioPlayerEngine: ObservableObject {
             if FileManager.default.fileExists(atPath: dest.path),
                let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
                let sz = attrs[.size] as? Int64, sz > 32_768 {
-                return (AVPlayerItem(url: dest), nil)
+                return (makePrecisePlayerItem(url: dest), nil)
             }
 
             if allowFastChunkPreview {
@@ -928,10 +1004,10 @@ public final class AudioPlayerEngine: ObservableObject {
                         }
                     }
                 }
-                return (AVPlayerItem(url: initialReadyURL), nil)
+                return (makePrecisePlayerItem(url: initialReadyURL), nil)
             } else {
                 let localURL = try await DashFlacRemuxer.remuxToFile(manifestRaw: manifest, headers: desc.headers, destinationURL: dest)
-                return (AVPlayerItem(url: localURL), nil)
+                return (makePrecisePlayerItem(url: localURL), nil)
             }
         }
 
@@ -940,7 +1016,7 @@ public final class AudioPlayerEngine: ObservableObject {
         }
 
         if url.isFileURL {
-            return (AVPlayerItem(url: url), nil)
+            return (makePrecisePlayerItem(url: url), nil)
         }
 
         // 2. YouTube googlevideo.com rejects AVPlayer's open-ended `Range: bytes=0-` with HTTP 403.
@@ -956,7 +1032,7 @@ public final class AudioPlayerEngine: ObservableObject {
                     knownLength: knownLength,
                     headers: desc.headers
                 )
-                let asset = AVURLAsset(url: customURL)
+                let asset = AVURLAsset(url: customURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
                 asset.resourceLoader.setDelegate(loader, queue: loader.queue)
                 let item = AVPlayerItem(asset: asset)
                 item.preferredForwardBufferDuration = 2.5
@@ -964,23 +1040,14 @@ public final class AudioPlayerEngine: ObservableObject {
             }
         }
 
-        let asset: AVURLAsset
-        if desc.headers.isEmpty {
-            asset = AVURLAsset(url: url)
-        } else {
-            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": desc.headers])
-        }
-        // Start playback after buffering only the first small chunk (~2.5s), streaming the full song afterwards.
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 2.5
-        return (item, nil)
+        return (makePrecisePlayerItem(url: url, headers: desc.headers), nil)
     }
 
     private func handoffFullDashFlac(localURL: URL, trackId: String, desc: AudioStreamDescriptor) {
         guard currentTrack?.spotifyId == trackId, !isCrossfading else { return }
         let resumePos = currentTime
         let wasPlaying = isPlaying
-        let fullItem = AVPlayerItem(url: localURL)
+        let fullItem = makePrecisePlayerItem(url: localURL)
         itemStatusObs?.invalidate()
         itemStatusObs = fullItem.observe(\.status, options: [.new]) { [weak self] observed, _ in
             Task { @MainActor in
@@ -1071,7 +1138,7 @@ public final class AudioPlayerEngine: ObservableObject {
             }
 
             let incomingPlayer = AVPlayer(playerItem: nextItem)
-            incomingPlayer.automaticallyWaitsToMinimizeStalling = false
+            incomingPlayer.automaticallyWaitsToMinimizeStalling = true
             incomingPlayer.volume = 0.0
 
             // Commit queue transition & swap active player cleanly.
@@ -1559,11 +1626,13 @@ public final class AudioPlayerEngine: ObservableObject {
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor in
                 guard let self else { return }
-                let sec = time.seconds
-                if sec.isFinite && sec >= 0 {
-                    self.currentTime = sec
-                    self.clockAnchorTrackTime = sec
-                    self.clockAnchorWallDate = Date()
+                if !self.isSeeking {
+                    let sec = time.seconds
+                    if sec.isFinite && sec >= 0 {
+                        self.currentTime = sec
+                        self.clockAnchorTrackTime = sec
+                        self.clockAnchorWallDate = Date()
+                    }
                 }
                 if let itemDur = self.player.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
                     let prevDur = self.duration

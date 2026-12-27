@@ -23,6 +23,8 @@ public enum DashFlacRemuxer {
         public let mediaTemplate: String
         public let startNumber: Int
         public let segmentCount: Int
+        public let timescale: UInt64
+        public let segmentDurations: [UInt64]
     }
 
     public static func decodeMPD(from raw: String) -> String? {
@@ -44,33 +46,49 @@ public enum DashFlacRemuxer {
         guard let initRaw = firstMatch(in: xml, pattern: #"initialization="([^"]+)""#),
               let mediaRaw = firstMatch(in: xml, pattern: #"media="([^"]+)""#) else { return nil }
         let startNumber = firstMatch(in: xml, pattern: #"startNumber="(\d+)""#).flatMap(Int.init) ?? 1
-        let count = segmentCount(in: xml)
-        guard count > 0 else { return nil }
+        let timescale = firstMatch(in: xml, pattern: #"timescale="(\d+)""#).flatMap(UInt64.init) ?? 0
+        let durations = segmentDurations(in: xml)
+        guard !durations.isEmpty else { return nil }
         return ParsedMPD(
             initURL: htmlUnescape(initRaw),
             mediaTemplate: htmlUnescape(mediaRaw),
             startNumber: startNumber,
-            segmentCount: count
+            segmentCount: durations.count,
+            timescale: timescale,
+            segmentDurations: durations
         )
     }
 
     public static func segmentCount(in mpd: String) -> Int {
+        segmentDurations(in: mpd).count
+    }
+
+    public static func segmentDurations(in mpd: String) -> [UInt64] {
         guard let sRegex = try? NSRegularExpression(pattern: #"<S\b[^>]*/?>"#),
-              let rRegex = try? NSRegularExpression(pattern: #"\br="(\d+)""#) else { return 0 }
+              let dRegex = try? NSRegularExpression(pattern: #"\bd="(\d+)""#),
+              let rRegex = try? NSRegularExpression(pattern: #"\br="(\d+)""#) else { return [] }
         let ns = mpd as NSString
-        var total = 0
+        var out: [UInt64] = []
         for m in sRegex.matches(in: mpd, range: NSRange(location: 0, length: ns.length)) {
             let tag = ns.substring(with: m.range)
             let tagNS = tag as NSString
+            let dur: UInt64
+            if let dm = dRegex.firstMatch(in: tag, range: NSRange(location: 0, length: tagNS.length)) {
+                dur = UInt64(tagNS.substring(with: dm.range(at: 1))) ?? 0
+            } else {
+                dur = 0
+            }
             let repeatCount: Int
             if let rm = rRegex.firstMatch(in: tag, range: NSRange(location: 0, length: tagNS.length)) {
                 repeatCount = Int(tagNS.substring(with: rm.range(at: 1))) ?? 0
             } else {
                 repeatCount = 0
             }
-            total += 1 + repeatCount
+            for _ in 0..<(1 + repeatCount) {
+                out.append(dur)
+            }
         }
-        return total
+        return out
     }
 
     /// Pulls STREAMINFO metadata block bytes out of an fMP4 init segment's `dfLa` box.
@@ -110,13 +128,62 @@ public enum DashFlacRemuxer {
         return out
     }
 
-    public static func buildFlacHeader(streamInfo: Data) -> Data {
+    public struct FlacSeekPoint: Sendable {
+        public let sampleNumber: UInt64
+        public let streamOffset: UInt64
+        public let frameSamples: UInt16
+    }
+
+    public static func parseStreamInfoMetrics(_ streamInfo: Data) -> (sampleRate: UInt64, minBlockSize: UInt16) {
+        guard streamInfo.count >= 18 else { return (44_100, 4096) }
+        let b = [UInt8](streamInfo)
+        let minBlock = (UInt16(b[0]) << 8) | UInt16(b[1])
+        let sr = (UInt64(b[10]) << 12) | (UInt64(b[11]) << 4) | (UInt64(b[12]) >> 4)
+        return (sr > 0 ? sr : 44_100, minBlock > 0 ? minBlock : 4096)
+    }
+
+    public static func patchTotalSamples(_ streamInfo: Data, totalSamples: UInt64) -> Data {
+        guard streamInfo.count >= 18, totalSamples > 0 else { return streamInfo }
+        var bytes = [UInt8](streamInfo)
+        // STREAMINFO bits: byte 13 low 4 bits + bytes 14..17 = 36-bit totalSamples.
+        let clamped = totalSamples & 0x0F_FFFF_FFFF
+        bytes[13] = (bytes[13] & 0xF0) | UInt8((clamped >> 32) & 0x0F)
+        bytes[14] = UInt8((clamped >> 24) & 0xFF)
+        bytes[15] = UInt8((clamped >> 16) & 0xFF)
+        bytes[16] = UInt8((clamped >> 8) & 0xFF)
+        bytes[17] = UInt8(clamped & 0xFF)
+        return Data(bytes)
+    }
+
+    public static func encodeSeekTablePayload(_ points: [FlacSeekPoint]) -> Data {
+        var payload = Data(capacity: points.count * 18)
+        for p in points {
+            var s = p.sampleNumber.bigEndian
+            var o = p.streamOffset.bigEndian
+            var f = p.frameSamples.bigEndian
+            withUnsafeBytes(of: &s) { payload.append(contentsOf: $0) }
+            withUnsafeBytes(of: &o) { payload.append(contentsOf: $0) }
+            withUnsafeBytes(of: &f) { payload.append(contentsOf: $0) }
+        }
+        return payload
+    }
+
+    public static func buildFlacHeader(streamInfo: Data, seekPoints: [FlacSeekPoint] = []) -> Data {
         var header = Data([0x66, 0x4c, 0x61, 0x43]) // "fLaC"
-        header.append(0x80) // last-metadata-block flag | STREAMINFO(0)
+        let hasSeek = !seekPoints.isEmpty
+        header.append(hasSeek ? 0x00 : 0x80) // STREAMINFO(0), last flag only if no SEEKTABLE follows
         header.append(UInt8((streamInfo.count >> 16) & 0xFF))
         header.append(UInt8((streamInfo.count >> 8) & 0xFF))
         header.append(UInt8(streamInfo.count & 0xFF))
         header.append(streamInfo)
+        if hasSeek {
+            let seekPayload = encodeSeekTablePayload(seekPoints)
+            header.append(0x83) // last-metadata-block flag | SEEKTABLE(3)
+            header.append(UInt8((seekPayload.count >> 16) & 0xFF))
+            header.append(UInt8((seekPayload.count >> 8) & 0xFF))
+            header.append(UInt8(seekPayload.count & 0xFF))
+            header.append(seekPayload)
+        }
         return header
     }
 
@@ -153,7 +220,9 @@ public enum DashFlacRemuxer {
         let fm = FileManager.default
         if fm.fileExists(atPath: destinationURL.path),
            let attrs = try? fm.attributesOfItem(atPath: destinationURL.path),
-           let sz = attrs[.size] as? Int64, sz > 32_768 {
+           let sz = attrs[.size] as? Int64, sz > 32_768,
+           let head = try? FileHandle(forReadingFrom: destinationURL).read(upToCount: 5),
+           head.count == 5, head[4] == 0x00 { // Ensure cached FLAC already includes SEEKTABLE metadata block.
             return destinationURL
         }
 
@@ -165,7 +234,12 @@ public enum DashFlacRemuxer {
         guard let streamInfo = extractFlacStreamInfo(from: initData) else {
             throw DashFlacError.missingStreamInfo
         }
-        let flacHeader = buildFlacHeader(streamInfo: streamInfo)
+        let metrics = parseStreamInfoMetrics(streamInfo)
+        let effectiveTimescale = mpd.timescale > 0 ? mpd.timescale : metrics.sampleRate
+        let placeholderSeekPoints = (0..<mpd.segmentCount).map { _ in
+            FlacSeekPoint(sampleNumber: UInt64.max, streamOffset: 0, frameSamples: 0)
+        }
+        let initialHeader = buildFlacHeader(streamInfo: streamInfo, seekPoints: placeholderSeekPoints)
 
         let partURL = destinationURL.appendingPathExtension("part")
         try? fm.removeItem(at: partURL)
@@ -177,26 +251,49 @@ public enum DashFlacRemuxer {
             if !finished { try? fm.removeItem(at: partURL) }
         }
 
-        try fh.write(contentsOf: flacHeader)
+        try fh.write(contentsOf: initialHeader)
 
         let numbers = Array(mpd.startNumber..<(mpd.startNumber + mpd.segmentCount))
         let canFastStart = initialSegmentCount > 0 && previewURL != nil && onInitialReady != nil && numbers.count > initialSegmentCount
         var idx = 0
+        var audioByteOffset: UInt64 = 0
+        var cumulativeSamples: UInt64 = 0
+        var seekPoints: [FlacSeekPoint] = []
+        seekPoints.reserveCapacity(mpd.segmentCount)
+
+        func appendSegment(segIndex: Int, segData: Data) throws -> Data {
+            let mdat = extractMdatPayloads(from: segData)
+            let durUnits = segIndex < mpd.segmentDurations.count ? mpd.segmentDurations[segIndex] : 0
+            let segSamples = durUnits > 0 ? (durUnits * metrics.sampleRate) / max(effectiveTimescale, 1) : 0
+            if !mdat.isEmpty {
+                seekPoints.append(FlacSeekPoint(
+                    sampleNumber: cumulativeSamples,
+                    streamOffset: audioByteOffset,
+                    frameSamples: metrics.minBlockSize
+                ))
+                try fh.write(contentsOf: mdat)
+                audioByteOffset += UInt64(mdat.count)
+            } else {
+                seekPoints.append(FlacSeekPoint(sampleNumber: UInt64.max, streamOffset: 0, frameSamples: 0))
+            }
+            cumulativeSamples += segSamples
+            return mdat
+        }
 
         if canFastStart, let previewURL, let onInitialReady {
             let firstCount = min(initialSegmentCount, numbers.count)
             let firstBatch = Array(numbers[0..<firstCount])
             let fetched = try await fetchSegmentBatch(firstBatch, template: mpd.mediaTemplate, headers: headers, session: session)
-            var previewData = flacHeader
-            for (_, segData) in fetched {
-                let mdat = extractMdatPayloads(from: segData)
-                if !mdat.isEmpty {
-                    try fh.write(contentsOf: mdat)
-                    previewData.append(mdat)
-                }
+            var previewAudio = Data()
+            for (offset, (_, segData)) in fetched.enumerated() {
+                let mdat = try appendSegment(segIndex: offset, segData: segData)
+                if !mdat.isEmpty { previewAudio.append(mdat) }
             }
+            let previewStreamInfo = patchTotalSamples(streamInfo, totalSamples: cumulativeSamples)
+            var previewFile = buildFlacHeader(streamInfo: previewStreamInfo, seekPoints: seekPoints)
+            previewFile.append(previewAudio)
             try? fm.removeItem(at: previewURL)
-            try previewData.write(to: previewURL, options: .atomic)
+            try previewFile.write(to: previewURL, options: .atomic)
             await onInitialReady(previewURL)
             idx = firstCount
         }
@@ -207,11 +304,21 @@ public enum DashFlacRemuxer {
             try Task.checkCancellation()
             let batch = Array(numbers[idx..<min(idx + batchSize, numbers.count)])
             let fetched = try await fetchSegmentBatch(batch, template: mpd.mediaTemplate, headers: headers, session: session)
-            for (_, segData) in fetched {
-                let mdat = extractMdatPayloads(from: segData)
-                if !mdat.isEmpty { try fh.write(contentsOf: mdat) }
+            for (offset, (_, segData)) in fetched.enumerated() {
+                _ = try appendSegment(segIndex: idx + offset, segData: segData)
             }
             idx += batchSize
+        }
+
+        // Rewrite exact STREAMINFO (with totalSamples) + exact SEEKTABLE at file offset 0 for sample-accurate AVPlayer seeking!
+        while seekPoints.count < mpd.segmentCount {
+            seekPoints.append(FlacSeekPoint(sampleNumber: UInt64.max, streamOffset: 0, frameSamples: 0))
+        }
+        let finalStreamInfo = patchTotalSamples(streamInfo, totalSamples: cumulativeSamples)
+        let finalHeader = buildFlacHeader(streamInfo: finalStreamInfo, seekPoints: seekPoints)
+        if finalHeader.count == initialHeader.count {
+            try fh.seek(toOffset: 0)
+            try fh.write(contentsOf: finalHeader)
         }
 
         try fh.close()
