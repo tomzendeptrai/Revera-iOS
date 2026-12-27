@@ -147,17 +147,19 @@ public enum KaraokeTiming {
     }
 }
 
-// MARK: - Wrapping Word Flow Layout (iOS 16+)
+// MARK: - Wrapping Word Flow Layout (iOS 16+, Fixed Zoom-Safe Balanced Line Wrapping)
 
 public struct KaraokeWordWrapLayout: Layout {
     public var spaceWidth: CGFloat
     public var lineSpacing: CGFloat
     public var alignTrailing: Bool
+    public var maxLines: Int?
 
-    public init(spaceWidth: CGFloat = 7, lineSpacing: CGFloat = 6, alignTrailing: Bool = false) {
+    public init(spaceWidth: CGFloat = 6.5, lineSpacing: CGFloat = 5, alignTrailing: Bool = false, maxLines: Int? = nil) {
         self.spaceWidth = spaceWidth
         self.lineSpacing = lineSpacing
         self.alignTrailing = alignTrailing
+        self.maxLines = maxLines
     }
 
     public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -171,10 +173,12 @@ public struct KaraokeWordWrapLayout: Layout {
 
     public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
+        var placedIndices = Set<Int>()
         var y = bounds.minY
         for row in rows {
             var x = alignTrailing ? (bounds.maxX - row.width) : bounds.minX
             for item in row.items {
+                placedIndices.insert(item.index)
                 let yOffset = y + (row.height - item.size.height) * 0.5
                 subviews[item.index].place(
                     at: CGPoint(x: x, y: yOffset),
@@ -183,6 +187,12 @@ public struct KaraokeWordWrapLayout: Layout {
                 x += item.size.width + item.gapAfter
             }
             y += row.height + lineSpacing
+        }
+        // Hide any overflow subviews cleanly when maxLines truncates compact previews (Home/Mini banner).
+        if placedIndices.count < subviews.count {
+            for idx in subviews.indices where !placedIndices.contains(idx) {
+                subviews[idx].place(at: CGPoint(x: bounds.maxX + 4000, y: bounds.maxY + 4000), proposal: .zero)
+            }
         }
     }
 
@@ -199,16 +209,52 @@ public struct KaraokeWordWrapLayout: Layout {
     }
 
     private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        guard !subviews.isEmpty else { return [] }
+        let safeWidth = maxWidth.isFinite ? max(1, maxWidth - 2) : .infinity
+
+        var measured: [RowItem] = []
+        measured.reserveCapacity(subviews.count)
+        for (idx, sub) in subviews.enumerated() {
+            let size = sub.sizeThatFits(ProposedViewSize(width: safeWidth, height: nil))
+            let wantsSpace = sub[KaraokeSpaceAfterKey.self]
+            measured.append(RowItem(index: idx, size: size, gapAfter: wantsSpace ? spaceWidth : 0))
+        }
+
+        // 1. Greedy minimum-row pass at full zoomed-in width (guarantees every row fits at 1.0x active scale).
+        let greedy = packRows(items: measured, limit: safeWidth)
+        var finalRows = greedy
+
+        // 2. Balance word count across rows when wrapping onto 2+ lines (without ever adding extra rows or exceeding safeWidth).
+        if greedy.count >= 2 && maxLines == nil && safeWidth.isFinite {
+            let totalWidth = measured.reduce(CGFloat(0)) { $0 + $1.size.width + $1.gapAfter }
+            var lo = max(totalWidth / CGFloat(greedy.count), measured.map(\.size.width).max() ?? 0)
+            var hi = safeWidth
+            var best = greedy
+            for _ in 0..<8 {
+                let mid = (lo + hi) * 0.5
+                let cand = packRows(items: measured, limit: mid)
+                if cand.count <= greedy.count {
+                    best = cand
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            finalRows = best
+        }
+
+        if let maxLines, finalRows.count > maxLines {
+            return Array(finalRows.prefix(maxLines))
+        }
+        return finalRows
+    }
+
+    private func packRows(items: [RowItem], limit: CGFloat) -> [Row] {
         var rows: [Row] = []
         var current = Row()
 
-        for (idx, sub) in subviews.enumerated() {
-            let size = sub.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
-            let wantsSpace = sub[KaraokeSpaceAfterKey.self]
-            let gap = wantsSpace ? spaceWidth : 0
-
-            if !current.items.isEmpty && current.width + size.width > maxWidth + 0.5 {
-                // Trim trailing gap on previous row's last item.
+        for item in items {
+            if !current.items.isEmpty && current.width + item.size.width > limit + 0.5 {
                 if let last = current.items.last {
                     current.width -= last.gapAfter
                     current.items[current.items.count - 1] = RowItem(index: last.index, size: last.size, gapAfter: 0)
@@ -216,10 +262,9 @@ public struct KaraokeWordWrapLayout: Layout {
                 rows.append(current)
                 current = Row()
             }
-
-            current.items.append(RowItem(index: idx, size: size, gapAfter: gap))
-            current.width += size.width + gap
-            current.height = max(current.height, size.height)
+            current.items.append(item)
+            current.width += item.size.width + item.gapAfter
+            current.height = max(current.height, item.size.height)
         }
 
         if !current.items.isEmpty {
@@ -253,11 +298,15 @@ public struct KaraokeWordPieceView: View {
 
         Text(cluster.displayText)
             .font(font)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
             .foregroundStyle(.white.opacity(unsungOpacity))
             .overlay {
                 if p > 0.001 {
                     Text(cluster.displayText)
                         .font(font)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .foregroundStyle(.white)
                         .mask(
                             GeometryReader { geo in
@@ -301,16 +350,18 @@ public struct KaraokeLineTextView: View {
     public let inactiveFontSize: CGFloat
     public let unsungOpacity: Double
     public let wordSyncEnabled: Bool
+    public let maxLines: Int?
 
     public init(
         line: LyricLine,
         isActive: Bool,
         isPast: Bool,
         nowMs: Int64,
-        activeFontSize: CGFloat = 28,
-        inactiveFontSize: CGFloat = 26,
+        activeFontSize: CGFloat = 27,
+        inactiveFontSize: CGFloat = 27,
         unsungOpacity: Double = 0.36,
-        wordSyncEnabled: Bool = true
+        wordSyncEnabled: Bool = true,
+        maxLines: Int? = nil
     ) {
         self.line = line
         self.isActive = isActive
@@ -320,33 +371,59 @@ public struct KaraokeLineTextView: View {
         self.inactiveFontSize = inactiveFontSize
         self.unsungOpacity = unsungOpacity
         self.wordSyncEnabled = wordSyncEnabled
+        self.maxLines = maxLines
     }
 
     public var body: some View {
         let alignTrailing = line.voice == 2
-        if isActive, wordSyncEnabled, let words = line.words, !words.isEmpty {
+        // Always lay out every line at its FULL zoomed-in activeFontSize using identical wrapping so
+        // zooming in/out via GPU scaleEffect NEVER causes words to reflow or jump lines!
+        let layoutSize = max(activeFontSize, inactiveFontSize)
+
+        if wordSyncEnabled, let words = line.words, !words.isEmpty {
             let clusters = KaraokeTiming.buildClusters(from: words)
             KaraokeWordWrapLayout(
-                spaceWidth: activeFontSize * 0.27,
-                lineSpacing: activeFontSize * 0.18,
-                alignTrailing: alignTrailing
+                spaceWidth: layoutSize * 0.24,
+                lineSpacing: layoutSize * 0.18,
+                alignTrailing: alignTrailing,
+                maxLines: maxLines
             ) {
                 ForEach(clusters) { cluster in
-                    KaraokeWordPieceView(
-                        cluster: cluster,
-                        nowMs: nowMs,
-                        fontSize: activeFontSize,
-                        fontWeight: .bold,
-                        unsungOpacity: unsungOpacity
-                    )
+                    if isActive {
+                        KaraokeWordPieceView(
+                            cluster: cluster,
+                            nowMs: nowMs,
+                            fontSize: layoutSize,
+                            fontWeight: .bold,
+                            unsungOpacity: unsungOpacity
+                        )
+                    } else {
+                        Text(cluster.displayText)
+                            .font(.system(size: layoutSize, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .foregroundStyle(.white.opacity(isPast ? 0.34 : 0.44))
+                            .layoutValue(key: KaraokeSpaceAfterKey.self, value: cluster.hasSpaceAfter)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: alignTrailing ? .trailing : .leading)
+            .modifier(OptionalClipModifier(shouldClip: maxLines != nil))
         } else {
             Text(line.text)
-                .font(.system(size: isActive ? activeFontSize : inactiveFontSize, weight: .bold))
+                .font(.system(size: layoutSize, weight: .bold))
                 .foregroundStyle(.white.opacity(isActive ? 1.0 : (isPast ? 0.34 : 0.44)))
                 .multilineTextAlignment(alignTrailing ? .trailing : .leading)
+                .lineLimit(maxLines)
         }
+    }
+}
+
+private struct OptionalClipModifier: ViewModifier {
+    let shouldClip: Bool
+    func body(content: Content) -> some View {
+        if shouldClip { content.clipped() }
+        else { content }
     }
 }
 
@@ -381,9 +458,9 @@ public struct InlineNowPlayingLyricsPreview: View {
                                 activeFontSize: 16.5,
                                 inactiveFontSize: 16.5,
                                 unsungOpacity: 0.48,
-                                wordSyncEnabled: theme.wordByWordLyrics
+                                wordSyncEnabled: theme.wordByWordLyrics,
+                                maxLines: 2
                             )
-                            .lineLimit(2)
 
                             if let next = secondLine {
                                 Text(next.text)
@@ -443,9 +520,9 @@ public struct HomeLiveLyricsBanner: View {
                                 activeFontSize: 14.5,
                                 inactiveFontSize: 14.5,
                                 unsungOpacity: 0.48,
-                                wordSyncEnabled: theme.wordByWordLyrics
+                                wordSyncEnabled: theme.wordByWordLyrics,
+                                maxLines: 1
                             )
-                            .lineLimit(1)
 
                             Text(nextLine?.text ?? "\(track.name) · \(track.primaryArtist)")
                                 .font(.caption)
@@ -514,8 +591,8 @@ public struct AppleMusicInlineLyricsScroll: View {
                                         isActive: isActive,
                                         isPast: isPast,
                                         nowMs: nowMs,
-                                        activeFontSize: 28,
-                                        inactiveFontSize: 26,
+                                        activeFontSize: 27,
+                                        inactiveFontSize: 27,
                                         unsungOpacity: 0.38,
                                         wordSyncEnabled: theme.wordByWordLyrics
                                     )
@@ -539,7 +616,7 @@ public struct AppleMusicInlineLyricsScroll: View {
                                 .frame(maxWidth: .infinity, alignment: alignRight ? .trailing : .leading)
                                 .opacity(rowOpacity)
                                 .blur(radius: blurAmount)
-                                .scaleEffect(isActive ? 1.0 : 0.97, anchor: alignRight ? .trailing : .leading)
+                                .scaleEffect(isActive ? 1.0 : 0.90, anchor: alignRight ? .trailing : .leading)
                                 .animation(.spring(response: 0.42, dampingFraction: 0.86), value: activeIdx)
                                 .id(line.id)
                                 .contentShape(Rectangle())
