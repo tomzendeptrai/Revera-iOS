@@ -31,6 +31,20 @@ public struct SettingsView: View {
                             }
                         }
                     }
+
+                    Button {
+                        Task { await app.refreshAllSpotifyMetadata() }
+                    } label: {
+                        HStack {
+                            Label("Refresh All Spotify Metadata & Artwork", systemImage: "arrow.clockwise")
+                                .foregroundStyle(theme.accent)
+                            Spacer()
+                            if app.isRefreshingMetadata {
+                                ProgressView().controlSize(.small).tint(theme.accent)
+                            }
+                        }
+                    }
+                    .disabled(app.isRefreshingMetadata)
                 } else {
                     Button("Sign in with Spotify") {
                         dismiss()
@@ -140,7 +154,7 @@ public struct SettingsView: View {
             .listRowBackground(Color.white.opacity(0.06))
 
             Section("About & License") {
-                LabeledContent("Version", value: "1.6.3 (Native iOS)")
+                LabeledContent("Version", value: "1.6.4 (Native iOS)")
                 VStack(alignment: .leading, spacing: 6) {
                     Text("GPL-3.0 Open Source")
                         .font(.caption.weight(.semibold))

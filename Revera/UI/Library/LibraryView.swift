@@ -209,13 +209,31 @@ public struct LibraryView: View {
         .navigationTitle("Library")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task {
+                        await app.refreshAllSpotifyMetadata()
+                        player.refreshDownloadedTrackIds()
+                    }
+                } label: {
+                    if app.isRefreshingMetadata {
+                        ProgressView().controlSize(.small).tint(theme.accent)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .disabled(app.isRefreshingMetadata)
+                .accessibilityLabel("Refresh Spotify Metadata")
+
                 Button { app.showSettings = true } label: {
                     Image(systemName: "gearshape")
                 }
             }
         }
-        .refreshable { await app.loadLibrary(filter: selectedFilter) }
+        .refreshable {
+            await app.refreshAllSpotifyMetadata()
+            player.refreshDownloadedTrackIds()
+        }
     }
 
     private var downloadsSubtitle: String {

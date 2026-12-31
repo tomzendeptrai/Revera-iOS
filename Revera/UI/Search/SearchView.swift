@@ -51,7 +51,7 @@ public struct SearchView: View {
                             sectionTitle("Songs")
                             ForEach(res.tracks.prefix(selectedScope == 0 ? 6 : 20)) { track in
                                 TrackRowView(track: track) {
-                                    player.play(track: track, inQueue: res.tracks, contextName: "Search: \(query)")
+                                    player.playWithSpotifyRadio(track: track)
                                 }
                             }
                         }

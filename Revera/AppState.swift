@@ -39,6 +39,7 @@ public final class AppState: ObservableObject {
     @Published public var libraryItems: [LibraryItem] = []
     @Published public var isLoadingHome: Bool = false
     @Published public var isLoadingLibrary: Bool = false
+    @Published public var isRefreshingMetadata: Bool = false
     @Published public var homeError: String?
     @Published public var libraryError: String?
 
@@ -78,6 +79,23 @@ public final class AppState: ObservableObject {
             group.addTask { await self.loadProfile() }
             group.addTask { await self.loadHome(facet: self.selectedHomeFacet) }
             group.addTask { await self.loadLibrary() }
+        }
+    }
+
+    public func refreshAllSpotifyMetadata() async {
+        guard !isRefreshingMetadata else { return }
+        isRefreshingMetadata = true
+        defer { isRefreshingMetadata = false }
+
+        URLCache.shared.removeAllCachedResponses()
+        await spotify.invalidateCaches()
+        ImageCacheBuster.shared.bump()
+
+        if auth.isSignedIn {
+            _ = try? await auth.validToken(forceRefresh: true)
+            await loadProfileAndFeeds()
+            player.reloadCurrentTrackArtwork()
+            ImageCacheBuster.shared.bump()
         }
     }
 

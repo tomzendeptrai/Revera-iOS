@@ -6,10 +6,19 @@ import AVKit
 import MediaPlayer
 import UIKit
 
+/// Global cache-busting token bumped when the user refreshes Spotify metadata & cover artwork.
+@MainActor
+public final class ImageCacheBuster: ObservableObject {
+    public static let shared = ImageCacheBuster()
+    @Published public var version: Int = 0
+    public func bump() { version += 1 }
+}
+
 public struct ArtworkImage: View {
     public let url: URL?
     public let cornerRadius: CGFloat
     public let fallbackIcon: String
+    @ObservedObject private var cacheBuster = ImageCacheBuster.shared
 
     public init(url: URL?, cornerRadius: CGFloat = 8, fallbackIcon: String = "music.note") {
         self.url = url
@@ -33,6 +42,7 @@ public struct ArtworkImage: View {
                         }
                     }
                 }
+                .id("\(url?.absoluteString ?? "nil")-\(cacheBuster.version)")
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))

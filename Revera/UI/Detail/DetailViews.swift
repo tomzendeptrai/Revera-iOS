@@ -91,7 +91,11 @@ public struct PlaylistDetailView: View {
                                     player.shuffle = false
                                     player.play(track: first, inQueue: tracks, contextName: playlist?.name ?? initialTitle)
                                 },
-                                onReload: { Task { await loadInitial() } }
+                                onReload: {
+                                    URLCache.shared.removeAllCachedResponses()
+                                    ImageCacheBuster.shared.bump()
+                                    Task { await loadInitial() }
+                                }
                             )
                             .padding(.top, 4)
 

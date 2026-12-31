@@ -69,6 +69,13 @@ public actor SpotifyClient {
         return out
     }
 
+    public func invalidateCaches() {
+        cachedClientToken = nil
+        isrcCache.removeAll()
+        UserDefaults.standard.removeObject(forKey: "revera.spotify.clientToken")
+        URLCache.shared.removeAllCachedResponses()
+    }
+
     // MARK: - Tokens & HTTP Transport
 
     private func credentials(forceRefresh: Bool = false) async throws -> (SpotifyWebToken, String) {
@@ -132,6 +139,7 @@ public actor SpotifyClient {
         req.httpMethod = method
         req.httpBody = body
         req.timeoutInterval = 15
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("Bearer \(web.accessToken)", forHTTPHeaderField: "authorization")
         req.setValue(clientToken, forHTTPHeaderField: "client-token")
         req.setValue("WebPlayer", forHTTPHeaderField: "app-platform")
@@ -527,6 +535,86 @@ public actor SpotifyClient {
             return Artist(uri: u, name: n, images: Self.parseWebAPIImages(ar.array("images")), followers: ar.dict("followers")?.int64("total"), monthlyListeners: nil, verified: false)
         }
         return SearchResults(tracks: wTracks, playlists: wPlaylists, albums: wAlbums, artists: wArtists)
+    }
+
+    /// Fetches Spotify's Song Radio / personalized recommendations for a seed track (filtering out same-title duplicates).
+    public func recommendedRadioTracks(for seed: Track, limit: Int = 25) async -> [Track] {
+        let trackId = seed.spotifyId
+        guard !trackId.isEmpty else { return [] }
+        let seedTitleKey = LyricsParsers.matchKey(LyricsParsers.cleanTitle(seed.name))
+
+        func clean(_ list: [Track]) -> [Track] {
+            var seenUris = Set<String>([seed.uri])
+            var seenTitles = Set<String>()
+            if !seedTitleKey.isEmpty { seenTitles.insert(seedTitleKey) }
+            var out: [Track] = []
+            for t in list {
+                guard !t.uri.isEmpty, !seenUris.contains(t.uri) else { continue }
+                let tk = LyricsParsers.matchKey(LyricsParsers.cleanTitle(t.name))
+                if !tk.isEmpty && seenTitles.contains(tk) { continue }
+                seenUris.insert(t.uri)
+                if !tk.isEmpty { seenTitles.insert(tk) }
+                out.append(t)
+                if out.count >= limit { break }
+            }
+            return out
+        }
+
+        // 1. Primary: Spotify's native Song Radio (`seed_to_playlist` -> real personalized Radio playlist!).
+        if let mix = try? await getJSON("https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist/spotify:track:\(trackId)?response-format=json") {
+            let radioUri = mix.array("mediaItems").first?.str("uri")
+                ?? mix.str("uri")
+                ?? mix.dict("playlist")?.str("uri")
+            if let radioUri, radioUri.contains(":playlist:"),
+               let page = try? await playlistTracks(uri: radioUri, offset: 0, limit: limit + 10) {
+                let filtered = clean(page.tracks)
+                if !filtered.isEmpty { return filtered }
+            }
+        }
+
+        // 2. Fallback 1: Spotify radio-apollo station endpoint -> batch hydrate tracks via /v1/tracks.
+        if let station = try? await getJSON("https://spclient.wg.spotify.com/radio-apollo/v3/stations/spotify:track:\(trackId)?autoplay=true&count=\(limit + 8)") {
+            let uris = station.array("next_tracks").compactMap { $0.str("uri") }
+            let ids = uris.compactMap { $0.split(separator: ":").last.map(String.init) }.prefix(30)
+            if !ids.isEmpty,
+               let batch = try? await getJSON("https://api.spotify.com/v1/tracks?ids=\(ids.joined(separator: ","))") {
+                let parsed = batch.array("tracks").compactMap { Self.parseWebAPITrack($0) }
+                let filtered = clean(parsed)
+                if !filtered.isEmpty { return filtered }
+            }
+        }
+
+        // 3. Fallback 2: Spotify Web API /v1/recommendations seeded by track + primary artist.
+        var recURL = "https://api.spotify.com/v1/recommendations?seed_tracks=\(trackId)&limit=\(limit + 8)"
+        if let artistId = seed.artists.first?.uri.split(separator: ":").last.map(String.init), !artistId.isEmpty {
+            recURL += "&seed_artists=\(artistId)"
+        }
+        if let rec = try? await getJSON(recURL) {
+            let parsed = rec.array("tracks").compactMap { Self.parseWebAPITrack($0) }
+            let filtered = clean(parsed)
+            if !filtered.isEmpty { return filtered }
+        }
+
+        // 4. Fallback 3: Related artists' top tracks + primary artist's top tracks (never same song name!).
+        if let artistUri = seed.artists.first?.uri, !artistUri.isEmpty {
+            let artistId = artistUri.split(separator: ":").last.map(String.init) ?? artistUri
+            var pool: [Track] = []
+            if let related = try? await getJSON("https://api.spotify.com/v1/artists/\(artistId)/related-artists") {
+                let relIds = related.array("artists").compactMap { $0.str("id") }.prefix(4)
+                for rid in relIds {
+                    if let top = try? await getJSON("https://api.spotify.com/v1/artists/\(rid)/top-tracks") {
+                        pool.append(contentsOf: top.array("tracks").compactMap { Self.parseWebAPITrack($0) }.prefix(4))
+                    }
+                }
+            }
+            if let ownTop = try? await getJSON("https://api.spotify.com/v1/artists/\(artistId)/top-tracks") {
+                pool.append(contentsOf: ownTop.array("tracks").compactMap { Self.parseWebAPITrack($0) })
+            }
+            let filtered = clean(pool.shuffled())
+            if !filtered.isEmpty { return filtered }
+        }
+
+        return []
     }
 
     public func setTrackLiked(uri: String, liked: Bool) async throws {

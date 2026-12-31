@@ -140,6 +140,7 @@ public final class AudioPlayerEngine: ObservableObject {
     private var lyricsTask: Task<Void, Never>?
     private var bitrateTask: Task<Void, Never>?
     private var lookaheadTask: Task<Void, Never>?
+    private var radioTask: Task<Void, Never>?
     private var isCrossfading: Bool = false
     private var isSeeking: Bool = false
     private var seekGeneration: Int = 0
@@ -240,6 +241,7 @@ public final class AudioPlayerEngine: ObservableObject {
     }
 
     public func play(track: Track, inQueue tracks: [Track]? = nil, contextName: String = "Queue") {
+        radioTask?.cancel()
         self.contextName = contextName
         self.shuffleBag.removeAll()
         self.shufflePlayed.removeAll()
@@ -252,6 +254,40 @@ public final class AudioPlayerEngine: ObservableObject {
             self.currentIndex = 0
         }
         startCurrentTrack()
+    }
+
+    /// Plays a single selected track immediately (e.g. from Search) and populates Play Queue with Spotify's Song Radio recommendations.
+    public func playWithSpotifyRadio(track: Track, contextName: String? = nil) {
+        play(track: track, inQueue: [track], contextName: contextName ?? "Radio · \(track.name)")
+        radioTask?.cancel()
+        radioTask = Task { [weak self] in
+            guard let self else { return }
+            let recommended = await self.spotify.recommendedRadioTracks(for: track, limit: 25)
+            guard !Task.isCancelled, self.currentTrack?.uri == track.uri, !recommended.isEmpty else { return }
+            let existing = Set(self.queue.map(\.uri))
+            let additions = recommended.filter { !existing.contains($0.uri) }
+            guard !additions.isEmpty else { return }
+            self.queue.append(contentsOf: additions)
+            if self.shuffle {
+                self.ensureShuffleBagPopulated()
+            }
+            self.scheduleLookahead()
+        }
+    }
+
+    public func reloadCurrentTrackArtwork() {
+        guard let track = currentTrack, let coverURL = track.coverURL else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            var req = URLRequest(url: coverURL)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            if let (data, _) = try? await URLSession.shared.data(for: req),
+               let img = UIImage(data: data),
+               self.currentTrack?.uri == track.uri {
+                self.currentArtworkImage = img
+                self.updateNowPlayingInfo()
+            }
+        }
     }
 
     public func playNext(_ track: Track) {

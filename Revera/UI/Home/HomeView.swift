@@ -49,7 +49,21 @@ public struct HomeView: View {
         .navigationTitle(app.homeFeed?.greeting ?? "Home")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task { await app.refreshAllSpotifyMetadata() }
+                } label: {
+                    if app.isRefreshingMetadata {
+                        ProgressView().controlSize(.small).tint(theme.accent)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.88))
+                    }
+                }
+                .disabled(app.isRefreshingMetadata)
+                .accessibilityLabel("Refresh Spotify Metadata")
+
                 Button { app.showSettings = true } label: {
                     if let avatar = app.profile?.avatarURL, let url = URL(string: avatar) {
                         ArtworkImage(url: url, cornerRadius: 16, fallbackIcon: "person.fill")
@@ -66,7 +80,7 @@ public struct HomeView: View {
             }
         }
         .refreshable {
-            await app.loadHome(facet: app.selectedHomeFacet)
+            await app.refreshAllSpotifyMetadata()
         }
     }
 

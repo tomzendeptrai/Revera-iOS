@@ -13,6 +13,7 @@ public struct FullPlayerView: View {
     @EnvironmentObject var theme: ThemeManager
     @EnvironmentObject var player: AudioPlayerEngine
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var imageCacheBuster = ImageCacheBuster.shared
 
     @State private var showLyrics: Bool = false
     @State private var showQueue: Bool = false
@@ -93,6 +94,7 @@ public struct FullPlayerView: View {
                                 .opacity(isOverlayPane ? 0.76 : 0.70)
                         }
                     }
+                    .id("\(url.absoluteString)-\(imageCacheBuster.version)")
                 }
             }
             .overlay {
