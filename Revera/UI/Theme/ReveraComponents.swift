@@ -14,11 +14,81 @@ public final class ImageCacheBuster: ObservableObject {
     public func bump() { version += 1 }
 }
 
+/// High-speed in-memory decoded UIImage cache with request coalescing and off-main-thread decoding.
+public final class ArtworkImageCache: @unchecked Sendable {
+    public static let shared = ArtworkImageCache()
+
+    private let cache: NSCache<NSURL, UIImage> = {
+        let c = NSCache<NSURL, UIImage>()
+        c.countLimit = 400
+        c.totalCostLimit = 80 * 1024 * 1024
+        return c
+    }()
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.urlCache = URLCache.shared
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.timeoutIntervalForRequest = 10
+        return URLSession(configuration: cfg)
+    }()
+    private let lock = NSLock()
+    private var inFlight: [URL: Task<UIImage?, Never>] = [:]
+
+    public func cachedImage(for url: URL?) -> UIImage? {
+        guard let url else { return nil }
+        return cache.object(forKey: url as NSURL)
+    }
+
+    public func clearAll() {
+        cache.removeAllObjects()
+        lock.lock()
+        let tasks = inFlight.values
+        inFlight.removeAll()
+        lock.unlock()
+        for t in tasks { t.cancel() }
+    }
+
+    public func load(url: URL, ignoreCache: Bool = false) async -> UIImage? {
+        if !ignoreCache, let hit = cache.object(forKey: url as NSURL) {
+            return hit
+        }
+        lock.lock()
+        if !ignoreCache, let existing = inFlight[url] {
+            lock.unlock()
+            return await existing.value
+        }
+        let task = Task<UIImage?, Never> {
+            var req = URLRequest(url: url)
+            req.cachePolicy = ignoreCache ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad
+            guard let (data, resp) = try? await self.session.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let raw = UIImage(data: data) else {
+                return nil
+            }
+            let decoded = raw.preparingForDisplay() ?? raw
+            let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+            self.cache.setObject(decoded, forKey: url as NSURL, cost: max(cost, 1))
+            return decoded
+        }
+        inFlight[url] = task
+        lock.unlock()
+
+        let result = await task.value
+        lock.lock()
+        inFlight.removeValue(forKey: url)
+        lock.unlock()
+        return result
+    }
+}
+
 public struct ArtworkImage: View {
     public let url: URL?
     public let cornerRadius: CGFloat
     public let fallbackIcon: String
     @ObservedObject private var cacheBuster = ImageCacheBuster.shared
+    @State private var loadedImage: UIImage?
+    @State private var loadedVersion: Int = -1
 
     public init(url: URL?, cornerRadius: CGFloat = 8, fallbackIcon: String = "music.note") {
         self.url = url
@@ -27,25 +97,42 @@ public struct ArtworkImage: View {
     }
 
     public var body: some View {
+        let displayImage: UIImage? = {
+            if let hit = ArtworkImageCache.shared.cachedImage(for: url) { return hit }
+            if loadedVersion == cacheBuster.version { return loadedImage }
+            return nil
+        }()
+
         Color.clear
             .overlay {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        ZStack {
-                            Color.white.opacity(0.08)
-                            Image(systemName: fallbackIcon)
-                                .font(.system(size: 20))
-                                .foregroundStyle(.white.opacity(0.38))
-                        }
+                if let img = displayImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    ZStack {
+                        Color.white.opacity(0.08)
+                        Image(systemName: fallbackIcon)
+                            .font(.system(size: 20))
+                            .foregroundStyle(.white.opacity(0.38))
                     }
                 }
-                .id("\(url?.absoluteString ?? "nil")-\(cacheBuster.version)")
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .task(id: "\(url?.absoluteString ?? "nil")-\(cacheBuster.version)") {
+                guard let url else { loadedImage = nil; return }
+                if let hit = ArtworkImageCache.shared.cachedImage(for: url) {
+                    loadedImage = hit
+                    loadedVersion = cacheBuster.version
+                    return
+                }
+                let fetched = await ArtworkImageCache.shared.load(url: url)
+                if !Task.isCancelled {
+                    loadedImage = fetched
+                    loadedVersion = cacheBuster.version
+                }
+            }
     }
 }
 

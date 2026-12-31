@@ -92,9 +92,10 @@ public struct PlaylistDetailView: View {
                                     player.play(track: first, inQueue: tracks, contextName: playlist?.name ?? initialTitle)
                                 },
                                 onReload: {
+                                    ArtworkImageCache.shared.clearAll()
                                     URLCache.shared.removeAllCachedResponses()
                                     ImageCacheBuster.shared.bump()
-                                    Task { await loadInitial() }
+                                    Task { await loadInitial(forceRefresh: true) }
                                 }
                             )
                             .padding(.top, 4)
@@ -174,14 +175,19 @@ public struct PlaylistDetailView: View {
             .ignoresSafeArea(edges: .top)
 
             // Floating Circular Liquid Glass Top Bar (`<` & `•••`)
-            floatingDetailTopBar(onReload: { Task { await loadInitial() } })
+            floatingDetailTopBar(onReload: {
+                ArtworkImageCache.shared.clearAll()
+                URLCache.shared.removeAllCachedResponses()
+                ImageCacheBuster.shared.bump()
+                Task { await loadInitial(forceRefresh: true) }
+            })
         }
         .background(theme.background.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
-        .task { await loadInitial() }
+        .task { await loadInitial(forceRefresh: false) }
     }
 
-    private func loadInitial() async {
+    private func loadInitial(forceRefresh: Bool = false) async {
         isLoading = true
         loadError = nil
         do {
@@ -190,11 +196,10 @@ public struct PlaylistDetailView: View {
                 tracks = page.tracks
                 totalCount = page.total
             } else {
-                async let meta = try? app.spotify.playlist(uri: playlistUri)
-                let items = try await app.spotify.playlistTracks(uri: playlistUri, offset: 0, limit: 100)
-                playlist = await meta
-                tracks = items.tracks
-                totalCount = items.total
+                let res = try await app.spotify.playlistWithTracks(uri: playlistUri, limit: 100, forceRefresh: forceRefresh)
+                playlist = res.playlist
+                tracks = res.tracks
+                totalCount = res.total
             }
         } catch {
             loadError = error.localizedDescription

@@ -7,7 +7,10 @@ import SwiftUI
 public struct ReveraApp: App {
     @StateObject private var app = AppState()
 
-    public init() {}
+    public init() {
+        // Expand shared URLCache from iOS default (512 KB / 10 MB) so Spotify cover art stays warm across restarts.
+        URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 150 * 1024 * 1024)
+    }
 
     public var body: some Scene {
         WindowGroup {

@@ -67,6 +67,46 @@ public final class AppState: ObservableObject {
         self.animatedCovers = animatedCovers
         self.player = player
         self.lyricsService = lyricsService
+        if auth.isSignedIn {
+            restoreCachedMetadataFromDisk()
+        }
+    }
+
+    private func metadataCacheDir() -> URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ReveraSpotifyCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func restoreCachedMetadataFromDisk() {
+        let dir = metadataCacheDir()
+        if let data = try? Data(contentsOf: dir.appendingPathComponent("profile.json")),
+           let p = try? JSONDecoder().decode(UserProfile.self, from: data) {
+            self.profile = p
+        }
+        if let data = try? Data(contentsOf: dir.appendingPathComponent("home.json")),
+           let h = try? JSONDecoder().decode(HomeFeed.self, from: data) {
+            self.homeFeed = h
+        }
+        if let data = try? Data(contentsOf: dir.appendingPathComponent("library.json")),
+           let l = try? JSONDecoder().decode([LibraryItem].self, from: data) {
+            self.libraryItems = l
+        }
+    }
+
+    private func saveMetadataCache<T: Encodable>(_ value: T, filename: String) {
+        let url = metadataCacheDir().appendingPathComponent(filename)
+        if let data = try? JSONEncoder().encode(value) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    public func clearMetadataDiskCache() {
+        let dir = metadataCacheDir()
+        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for f in files { try? FileManager.default.removeItem(at: f) }
+        }
     }
 
     public func bootstrapIfSignedIn() async {
@@ -87,6 +127,8 @@ public final class AppState: ObservableObject {
         isRefreshingMetadata = true
         defer { isRefreshingMetadata = false }
 
+        clearMetadataDiskCache()
+        ArtworkImageCache.shared.clearAll()
         URLCache.shared.removeAllCachedResponses()
         await spotify.invalidateCaches()
         ImageCacheBuster.shared.bump()
@@ -102,6 +144,7 @@ public final class AppState: ObservableObject {
     public func loadProfile() async {
         if let p = try? await spotify.userProfile() {
             self.profile = p
+            saveMetadataCache(p, filename: "profile.json")
         }
     }
 
@@ -110,7 +153,9 @@ public final class AppState: ObservableObject {
         isLoadingHome = true
         homeError = nil
         do {
-            homeFeed = try await spotify.homeFeed(facet: facet)
+            let feed = try await spotify.homeFeed(facet: facet)
+            homeFeed = feed
+            if facet.isEmpty { saveMetadataCache(feed, filename: "home.json") }
         } catch {
             homeError = error.localizedDescription
         }
@@ -121,7 +166,9 @@ public final class AppState: ObservableObject {
         isLoadingLibrary = true
         libraryError = nil
         do {
-            libraryItems = try await spotify.libraryItems(filter: filter)
+            let items = try await spotify.libraryItems(filter: filter)
+            libraryItems = items
+            if filter == nil { saveMetadataCache(items, filename: "library.json") }
         } catch {
             libraryError = error.localizedDescription
         }

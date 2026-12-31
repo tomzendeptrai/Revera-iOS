@@ -34,11 +34,26 @@ public actor SpotifyClient {
     private let deviceId: String
     private let gqlHashes: [String: String]
     private var cachedClientToken: StoredClientToken?
+    private var inFlightClientTokenTask: Task<StoredClientToken, Error>?
+    private var failedGqlOps: Set<String> = []
     private var isrcCache: [String: String] = [:]
+    private var playlistCache: [String: (fetchedAt: Date, playlist: Playlist, tracks: [Track], total: Int)] = [:]
+    private var albumCache: [String: (fetchedAt: Date, album: Album, tracks: [Track])] = [:]
+    private var artistCache: [String: (fetchedAt: Date, page: ArtistPageData)] = [:]
+    private let memoryCacheTTL: TimeInterval = 300
 
-    public init(auth: SpotifyAuthManager, session: URLSession = .shared) {
+    public init(auth: SpotifyAuthManager, session: URLSession? = nil) {
         self.auth = auth
-        self.session = session
+        if let session {
+            self.session = session
+        } else {
+            let cfg = URLSessionConfiguration.default
+            cfg.httpMaximumConnectionsPerHost = 8
+            cfg.timeoutIntervalForRequest = 8
+            cfg.timeoutIntervalForResource = 20
+            cfg.waitsForConnectivity = false
+            self.session = URLSession(configuration: cfg)
+        }
         if let saved = UserDefaults.standard.string(forKey: "revera.spotify.deviceId") {
             self.deviceId = saved
         } else {
@@ -71,7 +86,13 @@ public actor SpotifyClient {
 
     public func invalidateCaches() {
         cachedClientToken = nil
+        inFlightClientTokenTask?.cancel()
+        inFlightClientTokenTask = nil
+        failedGqlOps.removeAll()
         isrcCache.removeAll()
+        playlistCache.removeAll()
+        albumCache.removeAll()
+        artistCache.removeAll()
         UserDefaults.standard.removeObject(forKey: "revera.spotify.clientToken")
         URLCache.shared.removeAllCachedResponses()
     }
@@ -81,17 +102,33 @@ public actor SpotifyClient {
     private func credentials(forceRefresh: Bool = false) async throws -> (SpotifyWebToken, String) {
         let web = try await auth.validToken(forceRefresh: forceRefresh)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        if let c = cachedClientToken,
+        if !forceRefresh,
+           let c = cachedClientToken,
            c.expiresAtMs - nowMs > 3_600_000,
            c.clientId.isEmpty || c.clientId == web.clientId {
             return (web, c.token)
         }
-        let minted = try await mintClientToken(web: web)
-        cachedClientToken = minted
-        if let encoded = try? JSONEncoder().encode(minted) {
-            UserDefaults.standard.set(encoded, forKey: "revera.spotify.clientToken")
+        // Coalesce concurrent clienttoken mint requests so parallel startup fetches share one round-trip.
+        let task: Task<StoredClientToken, Error>
+        if let existing = inFlightClientTokenTask {
+            task = existing
+        } else {
+            let newTask = Task { try await self.mintClientToken(web: web) }
+            inFlightClientTokenTask = newTask
+            task = newTask
         }
-        return (web, minted.token)
+        do {
+            let minted = try await task.value
+            inFlightClientTokenTask = nil
+            cachedClientToken = minted
+            if let encoded = try? JSONEncoder().encode(minted) {
+                UserDefaults.standard.set(encoded, forKey: "revera.spotify.clientToken")
+            }
+            return (web, minted.token)
+        } catch {
+            inFlightClientTokenTask = nil
+            throw error
+        }
     }
 
     private func mintClientToken(web: SpotifyWebToken) async throws -> StoredClientToken {
@@ -138,7 +175,7 @@ public actor SpotifyClient {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.httpBody = body
-        req.timeoutInterval = 15
+        req.timeoutInterval = 8
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("Bearer \(web.accessToken)", forHTTPHeaderField: "authorization")
         req.setValue(clientToken, forHTTPHeaderField: "client-token")
@@ -171,6 +208,9 @@ public actor SpotifyClient {
     }
 
     public func gqlQuery(_ operationName: String, variables: [String: Any]) async throws -> [String: Any] {
+        if failedGqlOps.contains(operationName) {
+            throw SpotifyClientError.unknownOperation(operationName)
+        }
         guard let hash = gqlHashes[operationName] else {
             throw SpotifyClientError.unknownOperation(operationName)
         }
@@ -188,10 +228,16 @@ public actor SpotifyClient {
         let (code, data) = try await send(method: "POST", urlString: "https://api-partner.spotify.com/pathfinder/v2/query", body: body)
         guard code == 200,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            if code == 400 || code == 404 {
+                failedGqlOps.insert(operationName)
+            }
             throw SpotifyClientError.httpError(code, String(data: data, encoding: .utf8)?.prefix(200).description ?? "")
         }
         if let errors = root["errors"] as? [[String: Any]], !errors.isEmpty, root["data"] == nil {
             let msg = errors.first?["message"] as? String ?? "GraphQL error"
+            if msg.localizedCaseInsensitiveContains("PersistedQueryNotFound") || msg.localizedCaseInsensitiveContains("Unknown") {
+                failedGqlOps.insert(operationName)
+            }
             throw SpotifyClientError.graphqlError(operationName, msg)
         }
         return root
@@ -261,8 +307,10 @@ public actor SpotifyClient {
             }
         }
 
-        // Fallback: build Home feed cleanly from user's playlists & recently played via Web API v1.
-        let playlists = (try? await libraryItemsWebAPI(offset: 0, limit: 20)) ?? []
+        // Fallback: build Home feed concurrently from user's playlists & recently played via Web API v1.
+        async let playlistsTask = try? libraryItemsWebAPI(offset: 0, limit: 20)
+        async let recentTask = try? getJSON("https://api.spotify.com/v1/me/player/recently-played?limit=15")
+        let playlists = await playlistsTask ?? []
         let liked = MediaCard(uri: "spotify:liked", kind: .likedSongs, title: "Liked Songs", subtitle: "Playlist", images: [])
         let shortcutCards = [liked] + playlists.prefix(7).map {
             MediaCard(uri: $0.uri, kind: $0.kind, title: $0.name, subtitle: $0.subtitle, images: $0.images)
@@ -272,7 +320,7 @@ public actor SpotifyClient {
             let cards = playlists.map { MediaCard(uri: $0.uri, kind: $0.kind, title: $0.name, subtitle: $0.subtitle, images: $0.images) }
             shelves.append(HomeShelf(id: "your-playlists", title: "Your Playlists", items: cards, isShortcuts: false))
         }
-        if let recent = try? await getJSON("https://api.spotify.com/v1/me/player/recently-played?limit=15") {
+        if let recent = await recentTask {
             let recentCards = recent.array("items").compactMap { item -> MediaCard? in
                 guard let tr = item.dict("track"), let album = tr.dict("album"),
                       let aUri = album.str("uri"), let aName = album.str("name") else { return nil }
@@ -409,7 +457,68 @@ public actor SpotifyClient {
         return (tracks, total)
     }
 
-    public func albumDetails(uri: String, offset: Int = 0, limit: Int = 50) async throws -> (album: Album, tracks: [Track]) {
+    /// Single-roundtrip playlist metadata + initial tracks fetch with 5-minute in-memory TTL cache.
+    public func playlistWithTracks(uri: String, limit: Int = 100, forceRefresh: Bool = false) async throws -> (playlist: Playlist, tracks: [Track], total: Int) {
+        if !forceRefresh,
+           let cached = playlistCache[uri],
+           Date().timeIntervalSince(cached.fetchedAt) < memoryCacheTTL {
+            return (cached.playlist, cached.tracks, cached.total)
+        }
+
+        if let root = try? await gqlQuery("fetchPlaylist", variables: [
+            "uri": uri,
+            "offset": 0,
+            "limit": limit,
+            "enableWatchFeedEntrypoint": false,
+            "includeEpisodeContentRatingsV2": true
+        ]),
+        let plNode = root.dict("data.playlistV2"),
+        let pl = Self.parsePlaylist(plNode) {
+            let content = plNode.dict("content")
+            let total = content?.int("totalCount") ?? pl.trackCount
+            let tracks = content?.array("items").compactMap { row -> Track? in
+                Self.parseTrack(row.dict("itemV2.data"), uid: row.str("uid"))
+            } ?? []
+            if !tracks.isEmpty || total == 0 {
+                playlistCache[uri] = (Date(), pl, tracks, total)
+                return (pl, tracks, total)
+            }
+        }
+
+        // Single-roundtrip Web API fallback (returns both playlist metadata + up to 100 tracks with ISRC!).
+        let pid = uri.split(separator: ":").last.map(String.init) ?? uri
+        if let p = try? await getJSON("https://api.spotify.com/v1/playlists/\(pid)") {
+            let tracksObj = p.dict("tracks")
+            let total = tracksObj?.int("total") ?? 0
+            let pl = Playlist(
+                uri: p.str("uri") ?? uri,
+                name: Self.cleanSpotifyText(p.str("name")) ?? "",
+                description: Self.cleanSpotifyText(p.str("description")),
+                owner: Self.cleanSpotifyText(p.dict("owner")?.str("display_name")),
+                images: Self.parseWebAPIImages(p.array("images")),
+                trackCount: total,
+                editable: false
+            )
+            let tracks = tracksObj?.array("items").compactMap { Self.parseWebAPITrack($0.dict("track")) } ?? []
+            if !tracks.isEmpty || total == 0 {
+                playlistCache[uri] = (Date(), pl, tracks, total)
+                return (pl, tracks, total)
+            }
+        }
+
+        async let metaTask = playlist(uri: uri)
+        async let itemsTask = playlistTracks(uri: uri, offset: 0, limit: limit)
+        let (pl, page) = try await (metaTask, itemsTask)
+        playlistCache[uri] = (Date(), pl, page.tracks, page.total)
+        return (pl, page.tracks, page.total)
+    }
+
+    public func albumDetails(uri: String, offset: Int = 0, limit: Int = 50, forceRefresh: Bool = false) async throws -> (album: Album, tracks: [Track]) {
+        if !forceRefresh && offset == 0,
+           let cached = albumCache[uri],
+           Date().timeIntervalSince(cached.fetchedAt) < memoryCacheTTL {
+            return (cached.album, cached.tracks)
+        }
         if let root = try? await gqlQuery("getAlbum", variables: [
             "uri": uri,
             "locale": "",
@@ -426,7 +535,10 @@ public actor SpotifyClient {
                 }
                 return t
             }
-            if !tracks.isEmpty { return (album, tracks) }
+            if !tracks.isEmpty {
+                if offset == 0 { albumCache[uri] = (Date(), album, tracks) }
+                return (album, tracks)
+            }
         }
         let aid = uri.split(separator: ":").last.map(String.init) ?? uri
         guard let a = try await getJSON("https://api.spotify.com/v1/albums/\(aid)") else {
@@ -448,10 +560,16 @@ public actor SpotifyClient {
         )
         let ref = AlbumRef(uri: album.uri, name: album.name, images: imgs)
         let tracks = a.array("tracks.items").compactMap { Self.parseWebAPITrack($0, fallbackAlbum: ref) }
+        if offset == 0 { albumCache[uri] = (Date(), album, tracks) }
         return (album, tracks)
     }
 
-    public func artistPage(uri: String) async throws -> ArtistPageData {
+    public func artistPage(uri: String, forceRefresh: Bool = false) async throws -> ArtistPageData {
+        if !forceRefresh,
+           let cached = artistCache[uri],
+           Date().timeIntervalSince(cached.fetchedAt) < memoryCacheTTL {
+            return cached.page
+        }
         if let root = try? await gqlQuery("queryArtistOverview", variables: [
             "uri": uri,
             "locale": "",
@@ -462,10 +580,15 @@ public actor SpotifyClient {
             let headerURL = Self.parseImages(union.array("headerImage.data.sources")).first.flatMap { URL(string: $0.url) }
             let topTracks = union.array("discography.topTracks.items").compactMap { Self.parseTrack($0.dict("track"), uid: $0.str("uid")) }
             let releases = union.array("discography.popularReleasesAlbums.items").compactMap { Self.parseAlbum($0) }
-            return ArtistPageData(artist: artist, headerImageURL: headerURL, topTracks: topTracks, popularReleases: releases)
+            let page = ArtistPageData(artist: artist, headerImageURL: headerURL, topTracks: topTracks, popularReleases: releases)
+            artistCache[uri] = (Date(), page)
+            return page
         }
         let aid = uri.split(separator: ":").last.map(String.init) ?? uri
-        guard let a = try await getJSON("https://api.spotify.com/v1/artists/\(aid)") else {
+        async let artistReq = try? getJSON("https://api.spotify.com/v1/artists/\(aid)")
+        async let topReq = try? getJSON("https://api.spotify.com/v1/artists/\(aid)/top-tracks")
+        async let albumsReq = try? getJSON("https://api.spotify.com/v1/artists/\(aid)/albums?limit=15")
+        guard let a = await artistReq else {
             throw SpotifyClientError.invalidResponse("Artist not found")
         }
         let imgs = Self.parseWebAPIImages(a.array("images"))
@@ -477,14 +600,14 @@ public actor SpotifyClient {
             monthlyListeners: nil,
             verified: false
         )
-        let top = (try? await getJSON("https://api.spotify.com/v1/artists/\(aid)/top-tracks"))?
-            .array("tracks").compactMap { Self.parseWebAPITrack($0) } ?? []
-        let rels = (try? await getJSON("https://api.spotify.com/v1/artists/\(aid)/albums?limit=15"))?
-            .array("items").compactMap { item -> Album? in
-                guard let u = item.str("uri"), let n = item.str("name") else { return nil }
-                return Album(uri: u, name: n, artists: [ArtistRef(uri: artist.uri, name: artist.name)], images: Self.parseWebAPIImages(item.array("images")), type: (item.str("album_type") ?? "ALBUM").uppercased(), releaseDate: item.str("release_date"), trackCount: item.int("total_tracks") ?? 0)
-            } ?? []
-        return ArtistPageData(artist: artist, headerImageURL: artist.imageURL, topTracks: top, popularReleases: rels)
+        let top = (await topReq)?.array("tracks").compactMap { Self.parseWebAPITrack($0) } ?? []
+        let rels = (await albumsReq)?.array("items").compactMap { item -> Album? in
+            guard let u = item.str("uri"), let n = item.str("name") else { return nil }
+            return Album(uri: u, name: n, artists: [ArtistRef(uri: artist.uri, name: artist.name)], images: Self.parseWebAPIImages(item.array("images")), type: (item.str("album_type") ?? "ALBUM").uppercased(), releaseDate: item.str("release_date"), trackCount: item.int("total_tracks") ?? 0)
+        } ?? []
+        let page = ArtistPageData(artist: artist, headerImageURL: artist.imageURL, topTracks: top, popularReleases: rels)
+        artistCache[uri] = (Date(), page)
+        return page
     }
 
     public func searchAll(query: String, limit: Int = 20) async throws -> SearchResults {
@@ -595,19 +718,28 @@ public actor SpotifyClient {
             if !filtered.isEmpty { return filtered }
         }
 
-        // 4. Fallback 3: Related artists' top tracks + primary artist's top tracks (never same song name!).
+        // 4. Fallback 3: Related artists' top tracks + primary artist's top tracks concurrently (never same song name!).
         if let artistUri = seed.artists.first?.uri, !artistUri.isEmpty {
             let artistId = artistUri.split(separator: ":").last.map(String.init) ?? artistUri
+            async let relatedReq = try? getJSON("https://api.spotify.com/v1/artists/\(artistId)/related-artists")
+            async let ownTopReq = try? getJSON("https://api.spotify.com/v1/artists/\(artistId)/top-tracks")
             var pool: [Track] = []
-            if let related = try? await getJSON("https://api.spotify.com/v1/artists/\(artistId)/related-artists") {
+            if let related = await relatedReq {
                 let relIds = related.array("artists").compactMap { $0.str("id") }.prefix(4)
-                for rid in relIds {
-                    if let top = try? await getJSON("https://api.spotify.com/v1/artists/\(rid)/top-tracks") {
-                        pool.append(contentsOf: top.array("tracks").compactMap { Self.parseWebAPITrack($0) }.prefix(4))
+                let relTracks: [Track] = await withTaskGroup(of: [Track].self) { group in
+                    for rid in relIds {
+                        group.addTask {
+                            let top = try? await self.getJSON("https://api.spotify.com/v1/artists/\(rid)/top-tracks")
+                            return Array((top?.array("tracks").compactMap { Self.parseWebAPITrack($0) } ?? []).prefix(4))
+                        }
                     }
+                    var acc: [Track] = []
+                    for await batch in group { acc.append(contentsOf: batch) }
+                    return acc
                 }
+                pool.append(contentsOf: relTracks)
             }
-            if let ownTop = try? await getJSON("https://api.spotify.com/v1/artists/\(artistId)/top-tracks") {
+            if let ownTop = await ownTopReq {
                 pool.append(contentsOf: ownTop.array("tracks").compactMap { Self.parseWebAPITrack($0) })
             }
             let filtered = clean(pool.shuffled())

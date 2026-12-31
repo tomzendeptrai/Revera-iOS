@@ -26,6 +26,8 @@ public struct SettingsView: View {
                         Spacer()
                         Button("Sign Out", role: .destructive) {
                             Task {
+                                app.clearMetadataDiskCache()
+                                ArtworkImageCache.shared.clearAll()
                                 await auth.signOut()
                                 dismiss()
                             }
@@ -154,7 +156,7 @@ public struct SettingsView: View {
             .listRowBackground(Color.white.opacity(0.06))
 
             Section("About & License") {
-                LabeledContent("Version", value: "1.6.4 (Native iOS)")
+                LabeledContent("Version", value: "1.6.5 (Native iOS)")
                 VStack(alignment: .leading, spacing: 6) {
                     Text("GPL-3.0 Open Source")
                         .font(.caption.weight(.semibold))

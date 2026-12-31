@@ -209,7 +209,7 @@ public struct HomeShelf: Codable, Hashable, Identifiable, Sendable {
     public let isShortcuts: Bool
 }
 
-public struct HomeFeed: Sendable {
+public struct HomeFeed: Codable, Sendable {
     public let greeting: String
     public let chips: [HomeChip]
     public let shortcuts: [MediaCard]

@@ -7,8 +7,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "1.6.4"
-    CURRENT_PROJECT_VERSION: "106004"
+    MARKETING_VERSION: "1.6.5"
+    CURRENT_PROJECT_VERSION: "106005"
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -32,8 +32,8 @@ targets:
       properties:
         CFBundleDisplayName: Revera
         CFBundleName: Revera
-        CFBundleShortVersionString: "1.6.4"
-        CFBundleVersion: "106004"
+        CFBundleShortVersionString: "1.6.5"
+        CFBundleVersion: "106005"
         LSRequiresIPhoneOS: true
         UILaunchScreen:
           UIColorName: ""
